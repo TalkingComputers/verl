@@ -915,6 +915,10 @@ All knobs live under `distillation.omniopd.*`; defaults are the paper defaults (
 
 With the defaults, one student response can request 100 teacher continuations and up to 5,000 generated teacher tokens, excluding prompt tokens and retries. Set the chunk budget and concurrency to fit your teacher.
 
+An immediate natural stop counts as one empty continuation when both `ignore_eos` and `require_exact_length` are false. The built-in provider rejects aborted generations and zero-token responses without a natural stop reason. Exact-length requests still need the full token count.
+
+`omniopd/teacher/tokens_per_second` divides measured output tokens by elapsed time from the first teacher request to the last completion in the batch. Concurrent requests share that interval. Rows without teacher work do not affect measurement coverage. If any active provider cannot report token counts, the trainer omits throughput.
+
 ### Teacher providers
 
 Teacher continuations are produced by an `OmniOPDTeacherContinuationProvider` exposing `async generate_batch(request)`.

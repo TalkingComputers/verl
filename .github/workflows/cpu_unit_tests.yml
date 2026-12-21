@@ -44,6 +44,7 @@ on:
       - v0.*
     paths:
       - "**/*.py"
+      - "examples/on_policy_distillation_trainer/**"
       - "!tests/special_sanity/**"
       - .github/workflows/cpu_unit_tests.yml
 
@@ -108,6 +109,18 @@ jobs:
           echo '[pytest]' > pytest.ini
           echo 'python_files = *_on_cpu.py' >> pytest.ini
           pytest -s -x --asyncio-mode=auto tests/
+          pytest -s -x --asyncio-mode=auto -o python_files='test_*.py' \
+            tests/experimental/omniopd/test_chunking.py \
+            tests/experimental/omniopd/test_examples.py \
+            tests/experimental/omniopd/test_teacher_rollouts.py \
+            tests/experimental/omniopd/test_teacher_rollouts_scale.py \
+            tests/experimental/omniopd/test_verification.py \
+            tests/experimental/omniopd/test_loss.py \
+            tests/experimental/omniopd/test_rollout_builder.py \
+            tests/experimental/agent_loop/test_omniopd_teacher_logprob_skip.py \
+            tests/trainer/distillation/test_omniopd_config.py \
+            tests/trainer/ppo/test_omniopd_reference_policy.py \
+            tests/workers/test_omniopd_reference_kl.py
   cleanup:
     runs-on: ubuntu-latest
     needs: [setup, cpu_unit_tests]

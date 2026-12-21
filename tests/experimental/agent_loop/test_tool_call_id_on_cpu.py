@@ -129,7 +129,11 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
             apply_chat_template=apply_chat_template,
             _call_tool=call_tool,
         )
+        # OmniOPD prefix capture is a no-op when disabled; bind the real helper so
+        # the state handler's capture call path is exercised without capture payload.
+        loop.capture_omniopd_tool_results = ToolAgentLoop.capture_omniopd_tool_results.__get__(loop)
         agent_data = SimpleNamespace(
+            omniopd_capture_enabled=False,
             messages=[
                 {"role": "user", "content": "weather?"},
                 {

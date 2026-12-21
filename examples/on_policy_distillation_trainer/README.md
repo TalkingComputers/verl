@@ -10,9 +10,12 @@ This trainer jointly trains a student model with policy-gradient on-policy rollo
 | `run_qwen3_8b_megatron.sh`      | single   | text       | vLLM  | Megatron | NVIDIA   |
 | `run_qwen3_vl_8b_fsdp.sh`       | single   | VL         | vLLM  | FSDP     | NVIDIA   |
 | `run_qwen3_8b_mopd_fsdp.sh`     | multi    | text + VL  | vLLM  | FSDP     | NVIDIA   |
+| `run_qwen3_8b_omniopd_fsdp.sh`  | rollout  | text       | SGLang | FSDP     | NVIDIA   |
 
 Override `STUDENT_MODEL` and `TEACHER_MODEL` via env vars to swap model pairs in
 the single-teacher scripts. The MOPD script exposes per-teacher overrides.
+Use `run_omniopd_reproduction.sh` for the pinned reproduction profile and
+`run_omniopd_benchmark.sh` for env-driven benchmark runs.
 
 ## Key Flags
 
@@ -22,3 +25,6 @@ the single-teacher scripts. The MOPD script exposes per-teacher overrides.
 - `distillation.distillation_loss.loss_mode={k1, k3, forward_kl_topk, ...}`
 - `distillation.distillation_loss.use_policy_gradient=True|False`
 - `distillation.distillation_loss.topk=64`
+- `distillation.distillation_loss.loss_mode=omniopd_chunk`
+- `distillation.omniopd.verifier.path=<path to verifier module>`
+- `distillation.omniopd.teacher_rollout.continuation_provider_path=<external provider or null>`

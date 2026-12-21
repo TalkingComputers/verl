@@ -73,6 +73,29 @@ from .utils import set_random_seed
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
+DISTILLATION_LOGITS_MODE_NONE = "none"
+DISTILLATION_LOGITS_MODE_TOPK_LOGPROBS = "topk_logprobs"
+DISTILLATION_LOGITS_MODE_REFERENCE_KL = "reference_kl"
+SUPPORTED_DISTILLATION_LOGITS_MODES = frozenset(
+    (
+        DISTILLATION_LOGITS_MODE_NONE,
+        DISTILLATION_LOGITS_MODE_TOPK_LOGPROBS,
+        DISTILLATION_LOGITS_MODE_REFERENCE_KL,
+    )
+)
+
+
+def get_distillation_logits_mode(data: TensorDict) -> str:
+    logits_mode = tu.get_non_tensor_data(
+        data=data, key="distillation_logits_mode", default=DISTILLATION_LOGITS_MODE_NONE
+    )
+    if logits_mode not in SUPPORTED_DISTILLATION_LOGITS_MODES:
+        raise ValueError(
+            f"Unsupported distillation_logits_mode={logits_mode!r}; "
+            f"expected one of {sorted(SUPPORTED_DISTILLATION_LOGITS_MODES)}"
+        )
+    return logits_mode
+
 
 class MegatronEngine(BaseEngine):
     def __init__(
@@ -861,7 +884,12 @@ class MegatronEngineWithLMHead(MegatronEngine):
         use_fused_kernels = tu.get_non_tensor_data(batch, key="use_fused_kernels", default=False)
         calculate_entropy = tu.get_non_tensor_data(batch, key="calculate_entropy", default=False)
         calculate_sum_pi_squared = tu.get_non_tensor_data(batch, key="calculate_sum_pi_squared", default=False)
-        distillation_use_topk = tu.get_non_tensor_data(batch, key="distillation_use_topk", default=False)
+        distillation_logits_mode = get_distillation_logits_mode(batch)
+        distillation_use_topk = (
+            tu.get_non_tensor_data(batch, key="distillation_use_topk", default=False)
+            or distillation_logits_mode == DISTILLATION_LOGITS_MODE_TOPK_LOGPROBS
+        )
+        distillation_use_reference_kl = distillation_logits_mode == DISTILLATION_LOGITS_MODE_REFERENCE_KL
 
         if calculate_sum_pi_squared and use_fused_kernels:
             raise NotImplementedError(
@@ -971,9 +999,13 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     logits_bak = logits
 
                 # logits_processor_func return tensors with shape (1, total_nnz/cp_size)
-                if distillation_use_topk:
+                if distillation_use_topk or distillation_use_reference_kl:
                     ret.update(logits_processor_func(student_logits=logits_bak, data=batch, data_format=data_format))
                 log_probs = vocab_parallel_log_probs_from_logits(logits_bak, label)
+                if distillation_use_reference_kl:
+                    for key, value in ret.items():
+                        if key == "omniopd_reference_kl" and value.shape != log_probs.shape:
+                            raise ValueError("omniopd_reference_kl must match log_probs shape")
                 ret["log_probs"] = log_probs
                 return ret
 

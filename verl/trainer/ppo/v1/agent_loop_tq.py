@@ -91,6 +91,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     prompt[k] = v.data
                 else:
                     logger.exception(f"Unsupported type {type(v)} for key {k}")
+            if self.capture_omniopd_prefix_context and not validate:
+                prompt["capture_omniopd_prefix_context"] = True
 
             # “fire-and-forget” background tasks
             task = asyncio.create_task(
@@ -137,7 +139,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             logger.warning(f"Empty output for prompt {uid}_{session_id}")
             return
 
-        await self._compute_score(outputs, kwargs=kwargs)
+        if validate or self.need_streaming_reward_score:
+            await self._compute_score(outputs, kwargs=kwargs)
 
         final_output = outputs[-1]
         # TODO: Support output:list[AgentLoopOutput]
@@ -178,7 +181,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             # TODO: uniform response_mask and loss_mask
             field["loss_mask"] = field["response_mask"]
             field["input_ids"] = input_ids
-            field["position_ids"] = position_ids
+            # Store M-RoPE rows channels-last (seq, channels): (channels, seq)
+            # rows collate into a ragged_idx=2 nested tensor, which TensorDict
+            # slicing corrupts (scrambled shape metadata, truncated values
+            # buffers). Channels-last keeps the ragged dim first — the same
+            # well-supported layout as every other jagged field.
+            field["position_ids"] = (
+                position_ids.transpose(0, 1).contiguous() if position_ids.dim() == 2 else position_ids
+            )
             field["multi_modal_inputs"] = multi_modal_inputs
             fields.append(field)
             prompt_len, response_len = field["prompts"].size(0), field["responses"].size(0)

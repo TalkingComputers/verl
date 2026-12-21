@@ -258,6 +258,38 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
     assert merged.non_tensor_batch["tool_rewards"][0] == []
 
 
+def test_agent_loop_postprocess_preserves_input_metadata_with_reward_workers_on_cpu():
+    internal = _to_internal(
+        output_prompt_ids=[1],
+        output_response_ids=[2],
+        output_response_mask=[1],
+        metrics=AgentLoopMetrics(),
+        extra_fields={},
+        num_turns=1,
+        prompt_len=1,
+        response_len=1,
+    )
+    dummy_worker = type(
+        "_DummyWorker",
+        (),
+        {"reward_loop_worker_handles": [object()], "distillation_enabled": False},
+    )()
+
+    merged = AgentLoopWorker._postprocess(
+        dummy_worker,
+        inputs=[internal],
+        input_non_tensor_batch={
+            "data_source": np.array(["math"], dtype=object),
+            "raw_prompt": np.array([[{"role": "user", "content": "solve"}]], dtype=object),
+            "agent_name": np.array(["single_turn_agent"], dtype=object),
+        },
+    )
+
+    assert merged.non_tensor_batch["data_source"].tolist() == ["math"]
+    assert merged.non_tensor_batch["raw_prompt"][0][0]["content"] == "solve"
+    assert merged.non_tensor_batch["agent_name"].tolist() == ["single_turn_agent"]
+
+
 @pytest.mark.asyncio
 async def test_agent_loop_postprocess_accepts_read_only_routed_experts_on_cpu():
     class _DummyWorker:
@@ -275,6 +307,8 @@ async def test_agent_loop_postprocess_accepts_read_only_routed_experts_on_cpu():
             self.processor = None
             self.mm_processor_kwargs = {}
             self.reward_loop_worker_handles = None
+            self.use_agent_loop_teacher_logprobs = False
+            self.need_streaming_reward_score = True
 
     routed_experts = np.arange(8, dtype=np.int64).reshape(4, 2, 1)
     routed_experts.setflags(write=False)
@@ -308,6 +342,30 @@ async def test_agent_loop_postprocess_accepts_read_only_routed_experts_on_cpu():
     torch.testing.assert_close(internal.routed_experts[:, 2:6], expected)
     assert torch.count_nonzero(internal.routed_experts[:, :2]) == 0
     assert torch.count_nonzero(internal.routed_experts[:, 6:]) == 0
+
+
+def test_agent_loop_output_as_dict_promotes_omniopd_capture_fields_on_cpu():
+    """Regression test: OmniOPD message-span capture must land as top-level fields
+    so the TransferQueue write path persists them where OmniOPDMetadata reads."""
+    output = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[11, 12, 13],
+        response_mask=[1, 0, 1],
+        metrics=AgentLoopMetrics(),
+        extra_fields={
+            "omniopd_assistant_turn_spans": [{"start_token": 0, "end_token": 1, "role": "assistant_text"}],
+            "omniopd_response_role_mask": ["assistant_text", "tool_response", "assistant_text"],
+            "turn_scores": [],
+        },
+    )
+
+    field = output.as_dict()
+
+    assert field["omniopd_assistant_turn_spans"] == [{"start_token": 0, "end_token": 1, "role": "assistant_text"}]
+    assert field["omniopd_response_role_mask"] == ["assistant_text", "tool_response", "assistant_text"]
+    assert "omniopd_assistant_turn_spans" not in field["extra_fields"]
+    assert "omniopd_response_role_mask" not in field["extra_fields"]
+    assert field["extra_fields"] == {"turn_scores": []}
 
 
 class _FakeTokenizerCustomPad:

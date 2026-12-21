@@ -81,6 +81,52 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
 
+DISTILLATION_LOGITS_MODE_NONE = "none"
+DISTILLATION_LOGITS_MODE_TOPK_LOGPROBS = "topk_logprobs"
+DISTILLATION_LOGITS_MODE_REFERENCE_KL = "reference_kl"
+SUPPORTED_DISTILLATION_LOGITS_MODES = frozenset(
+    (
+        DISTILLATION_LOGITS_MODE_NONE,
+        DISTILLATION_LOGITS_MODE_TOPK_LOGPROBS,
+        DISTILLATION_LOGITS_MODE_REFERENCE_KL,
+    )
+)
+
+
+def orient_position_ids_rmpad(position_values: torch.Tensor, total_nnz: int) -> torch.Tensor:
+    """Orient flattened no-padding position ids for the model forward.
+
+    M-RoPE rows are stored per sample channels-last as (seq, channels) so that
+    jagged collation keeps the ragged dim first (ragged_idx=1), the only NJT
+    layout TensorDict slicing handles reliably — (channels, seq) rows collate
+    to ragged_idx=2, whose slicing corrupts the values buffer. The flattened
+    buffer is therefore normally (total_nnz, channels) and must be transposed
+    for the model; channels-first buffers from legacy writers are passed
+    through. Dispatch on the known token count, never on ``dim()``.
+    """
+    if position_values.dim() == 2:
+        if position_values.shape[-1] == total_nnz:
+            return position_values.unsqueeze(1)  # (channels, 1, total_nnz)
+        if position_values.shape[0] == total_nnz:
+            return position_values.transpose(0, 1).unsqueeze(1)  # channels-last buffer
+        raise ValueError(
+            f"position_ids values shape {tuple(position_values.shape)} does not align with "
+            f"total_nnz={total_nnz} from input_ids"
+        )
+    return position_values.unsqueeze(0)  # (1, total_nnz)
+
+
+def get_distillation_logits_mode(data: TensorDict) -> str:
+    logits_mode = tu.get_non_tensor_data(
+        data=data, key="distillation_logits_mode", default=DISTILLATION_LOGITS_MODE_NONE
+    )
+    if logits_mode not in SUPPORTED_DISTILLATION_LOGITS_MODES:
+        raise ValueError(
+            f"Unsupported distillation_logits_mode={logits_mode!r}; "
+            f"expected one of {sorted(SUPPORTED_DISTILLATION_LOGITS_MODES)}"
+        )
+    return logits_mode
+
 
 class FSDPEngine(BaseEngine):
     """
@@ -978,10 +1024,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
             if pad_mode == DatasetPadMode.NO_PADDING:
                 input_ids_rmpad = input_ids.values().unsqueeze(0)  # (1, total_nnz)
-                if position_ids.dim() == 3:
-                    position_ids_rmpad = position_ids.values().unsqueeze(1)  # (4, 1, total_nnz)
-                else:
-                    position_ids_rmpad = position_ids.values().unsqueeze(0)  # (1, total_nnz)
+                position_ids_rmpad = orient_position_ids_rmpad(position_ids.values(), input_ids_rmpad.shape[-1])
             else:
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
@@ -1096,13 +1139,20 @@ class FSDPEngineWithLMHead(FSDPEngine):
         calculate_sum_pi_squared = tu.get_non_tensor_data(
             data=micro_batch, key="calculate_sum_pi_squared", default=False
         )
-        distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+        distillation_logits_mode = get_distillation_logits_mode(micro_batch)
+        distillation_use_topk = (
+            tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+            or distillation_logits_mode == DISTILLATION_LOGITS_MODE_TOPK_LOGPROBS
+        )
+        distillation_use_reference_kl = distillation_logits_mode == DISTILLATION_LOGITS_MODE_REFERENCE_KL
 
         if calculate_sum_pi_squared and use_fused_kernels:
             raise NotImplementedError(
                 "calculate_sum_pi_squared=True is not supported with use_fused_kernels=True: "
                 "fused kernels do not materialize the full logits tensor needed for Σπ²."
             )
+        if distillation_use_reference_kl and use_fused_kernels:
+            raise ValueError("omniopd reference KL requires unfused logits")
 
         model_output = {}
 
@@ -1136,9 +1186,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 logits_rmpad.div_(temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(logits_rmpad.dtype))
 
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                inplace_backward = True
-                if calculate_entropy:
-                    inplace_backward = False
+                inplace_backward = not (calculate_entropy or distillation_use_reference_kl)
                 log_probs = logprobs_from_logits(
                     logits=logits_rmpad,
                     labels=input_ids_rmpad_rolled,
@@ -1165,7 +1213,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     sum_pi_squared_rmpad = verl_F.calculate_sum_pi_squared_from_logits(logits_rmpad)
 
                 # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
-                if distillation_use_topk:
+                if distillation_use_topk or distillation_use_reference_kl:
                     outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
                     cu_seqlens = input_ids.offsets()
                     for k, v in outputs.items():
@@ -1254,14 +1302,18 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
                     logits_rmpad = torch.cat([t for t in logits.unbind()])
                     input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-                    log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
+                    log_probs = logprobs_from_logits(
+                        logits=logits_rmpad,
+                        labels=input_ids_rmpad_rolled,
+                        inplace_backward=not distillation_use_reference_kl,
+                    )
 
                     # Mirror the use_remove_padding=True branch (see verl#6293).
                     # No Ulysses SP gather here: this branch is the no-SP path
                     # (log_probs is also not gathered) and pad_size is only
                     # populated in output_args along the use_remove_padding=True
                     # path of prepare_model_inputs.
-                    if distillation_use_topk:
+                    if distillation_use_topk or distillation_use_reference_kl:
                         outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
                         for k, v in outputs.items():
                             v = v.squeeze(0)
@@ -1297,6 +1349,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
         device_name = get_device_name()
         # actually, we should avoid assigning like this...
         micro_batch = micro_batch.to(get_device_id())
+        distillation_logits_mode = get_distillation_logits_mode(micro_batch)
+        use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
+        if distillation_logits_mode == DISTILLATION_LOGITS_MODE_REFERENCE_KL and use_fused_kernels:
+            raise ValueError("omniopd reference KL requires unfused logits")
         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
 
         # Honor mixed_precision.param_dtype resolved during FSDP setup. When dtype is fp32,

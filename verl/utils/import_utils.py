@@ -19,6 +19,7 @@ We assume package availability won't change during runtime.
 import importlib
 import importlib.util
 import os
+import sys
 import warnings
 from functools import cache, wraps
 from typing import Optional
@@ -105,8 +106,10 @@ def load_module(module_path: str, module_name: Optional[str] = None) -> object:
                     - "file://verl/utils/dataset/rl_dataset.py"
                     - "/path/to/verl/utils/dataset/rl_dataset.py"
         module_name (str, optional):
-            The name of the module to added to ``sys.modules``. If not provided, the module will not be added,
-                thus will not be cached and directly ``import``able.
+            The name to register the module under in ``sys.modules``. If not provided, a unique
+                name derived from the file path is used. The module is always registered so that it
+                can resolve itself during and after execution (e.g. ``@dataclass`` under
+                ``from __future__ import annotations`` looks up ``sys.modules[cls.__module__]``).
     """
     if not module_path:
         return None
@@ -129,20 +132,21 @@ def load_module(module_path: str, module_name: Optional[str] = None) -> object:
             raise ImportError(f"Could not load module from {module_path=}")
 
         module = importlib.util.module_from_spec(spec)
+        # Avoid overwriting an existing module with a different object.
+        if module_name is not None and module_name in sys.modules and sys.modules[module_name] is not module:
+            raise RuntimeError(
+                f"Module name '{module_name}' already in `sys.modules` and points to a different module."
+            )
+        # Register before exec_module so the module can resolve itself while executing:
+        # @dataclass under `from __future__ import annotations` (and typing.get_type_hints)
+        # looks up sys.modules[cls.__module__], which would otherwise be missing mid-exec.
+        # This matches the ordering importlib documents for manual module loading.
+        sys.modules[spec_name] = module
         try:
             spec.loader.exec_module(module)
         except Exception as e:
+            sys.modules.pop(spec_name, None)
             raise RuntimeError(f"Error loading module from {module_path=}") from e
-
-        if module_name is not None:
-            import sys
-
-            # Avoid overwriting an existing module with a different object.
-            if module_name in sys.modules and sys.modules[module_name] is not module:
-                raise RuntimeError(
-                    f"Module name '{module_name}' already in `sys.modules` and points to a different module."
-                )
-            sys.modules[module_name] = module
 
     return module
 

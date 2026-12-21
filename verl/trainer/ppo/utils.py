@@ -18,7 +18,11 @@ from enum import Enum
 from omegaconf import DictConfig
 
 from verl.single_controller.base import Worker
-from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.distillation import (
+    need_distillation_teacher_pool,
+    need_omniopd_colocated_reference_policy,
+    need_sampled_reference_logprobs,
+)
 from verl.trainer.ppo.core_algos import AdvantageEstimator
 
 WorkerType = type[Worker]
@@ -76,14 +80,14 @@ def need_reference_policy(
     config: DictConfig,
 ) -> bool:
     """Given the config, do we need ref policy."""
-    return config.algorithm.get("use_kl_in_reward", False) or config.actor_rollout_ref.actor.use_kl_loss
+    return need_sampled_reference_logprobs(config) or need_omniopd_colocated_reference_policy(config)
 
 
 def need_teacher_policy(
     config: DictConfig,
 ) -> bool:
     """Given the config, do we need distillation policy."""
-    return is_distillation_enabled(config.get("distillation"))
+    return need_distillation_teacher_pool(config)
 
 
 def need_reward_model(

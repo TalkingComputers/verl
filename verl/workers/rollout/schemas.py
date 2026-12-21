@@ -58,6 +58,7 @@ class Message(BaseModel):
     role: str
     content: str | dict[str, Any] | list[dict[str, Any]] | ToolResponse
     tool_calls: Optional[list[OpenAIFunctionToolCall]] = None
+    tool_call_id: Optional[str] = None
 
 
 class AsyncRolloutRequestStateEnum(str, Enum):

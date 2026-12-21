@@ -1,3 +1,7 @@
+This fork of [verl](https://github.com/verl-project/verl/tree/1ff76cc625e9820d2434dad1b6d9b8e5dd26a359) adds [OmniOPD](https://arxiv.org/abs/2606.01476) as an opt-in distillation loss. It trains on student rollouts using short teacher continuations, without requiring teacher logits.
+
+Start with the [single-turn FSDP example](examples/on_policy_distillation_trainer/run_qwen3_8b_omniopd_fsdp.sh) or see the [OmniOPD guide](docs/algo/opd.md#omniopd-black-box-teacher-distillation-via-rollout-verification) for `distillation.distillation_loss.loss_mode=omniopd_chunk`, custom teacher providers and multi-turn verification.
+
 <div align="center">
  👋 Hi, everyone!
     verl is a RL training library initiated by <b>ByteDance Seed team</b> and maintained by the verl community.

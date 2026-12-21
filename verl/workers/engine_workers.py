@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import functools
+import hashlib
 import logging
 import os
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
-from typing import Optional
+from typing import Literal, Optional
 
 import psutil
 import torch
@@ -28,9 +29,14 @@ from tensordict import NonTensorData, TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
+from verl.experimental.omniopd.reference_kl import (
+    OMNIOPD_REFERENCE_KL_KEY,
+    OmniOPDReferenceKLLoss,
+    ensure_omniopd_reference_kl_strategy_supported,
+)
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
-from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
+from verl.trainer.distillation import DistillationTeacherSignal, distillation_ppo_loss, is_distillation_enabled
 from verl.utils import tensordict_utils as tu
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_device_name, get_torch_device, set_expandable_segments
@@ -53,9 +59,18 @@ from verl.workers.config import (
 )
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
 from verl.workers.utils.losses import ppo_loss
+from verl.workers.utils.padding import no_padding_2_padding
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def compute_sampled_forward_kl(actor_log_probs: torch.Tensor, ref_log_probs: torch.Tensor) -> torch.Tensor:
+    log_ratio = ref_log_probs - actor_log_probs
+    pointwise_kl = torch.exp(log_ratio) - 1.0 - log_ratio
+    if pointwise_kl.numel() == 0:
+        return actor_log_probs.new_zeros((), dtype=torch.float32)
+    return pointwise_kl.float().mean()
 
 
 def _with_routing_replay_flag(enabled: bool):
@@ -583,6 +598,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(
                     distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
                 )
+                loss_settings = distillation_config.distillation_loss.loss_settings
+                if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+                    ensure_omniopd_reference_kl_strategy_supported(
+                        actor_config.strategy,
+                        allow_megatron=distillation_config.omniopd.reference_kl.enable_megatron,
+                    )
+                    if self.ref is None:
+                        raise ValueError("omniopd_chunk requires ActorRolloutRefWorker with a colocated reference")
+                    self.loss_fn = OmniOPDReferenceKLLoss(
+                        actor_loss_fn=self.loss_fn,
+                        reference_worker=self.ref,
+                        distillation_config=distillation_config,
+                    )
             else:
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
@@ -650,11 +678,121 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    @DistProfiler.annotate(color="olive", role="omniopd_reference_identity")
+    @_with_routing_replay_flag(enabled=False)
+    def compute_omniopd_reference_identity_metrics(self, data: TensorDict) -> TensorDict:
+        if self.ref is None:
+            raise ValueError("omniopd reference identity probe requires ActorRolloutRefWorker")
+        actor_kl_data = data.clone(recurse=True)
+        actor_logprob_data = data.clone(recurse=True)
+        ref_data = data.clone(recurse=True)
+        tu.assign_non_tensor(
+            actor_kl_data,
+            calculate_entropy=False,
+            compute_loss=True,
+            distillation_logits_mode="reference_kl",
+            use_fused_kernels=False,
+        )
+        tu.assign_non_tensor(
+            actor_logprob_data, calculate_entropy=False, compute_loss=False, distillation_logits_mode="none"
+        )
+        tu.assign_non_tensor(ref_data, calculate_entropy=False, compute_loss=False, distillation_logits_mode="none")
+        actor_loss_fn = self.actor.loss_fn
+        ref_loss_fn = self.ref.loss_fn
+
+        def identity_loss(model_output, data, dp_group):
+            reference_kl = no_padding_2_padding(model_output[OMNIOPD_REFERENCE_KL_KEY], data)
+            response_mask = data["response_mask"]
+            if response_mask.is_nested:
+                response_mask = response_mask.bool().to_padded_tensor(False)
+            else:
+                response_mask = response_mask.bool()
+            valid_kl = reference_kl[response_mask]
+            max_kl = valid_kl.max() if valid_kl.numel() else torch.zeros((), device=reference_kl.device)
+            return torch.zeros((), device=reference_kl.device), {"omniopd/reference_identity_max_kl": max_kl}
+
+        try:
+            if self.distillation_config is None:
+                raise ValueError("omniopd reference identity probe requires distillation config")
+            distillation_config = omega_conf_to_dataclass(self.distillation_config)
+            self.actor.set_loss_fn(
+                OmniOPDReferenceKLLoss(
+                    actor_loss_fn=identity_loss,
+                    reference_worker=self.ref,
+                    distillation_config=distillation_config,
+                )
+            )
+            actor_kl_output = self.actor.infer_batch(actor_kl_data)
+        finally:
+            self.actor.set_loss_fn(actor_loss_fn)
+            self.ref.set_loss_fn(ref_loss_fn)
+        actor_logprob_output = self.actor.infer_batch(actor_logprob_data)
+        ref_output = self.ref.infer_batch(ref_data)
+        if actor_kl_output is None or actor_logprob_output is None or ref_output is None:
+            return None
+        reference_kl = actor_kl_output[OMNIOPD_REFERENCE_KL_KEY]
+        response_mask = data["response_mask"]
+        if response_mask.is_nested:
+            response_mask = response_mask.bool().to_padded_tensor(False)
+        else:
+            response_mask = response_mask.bool()
+        valid_reference_kl = no_padding_2_padding(reference_kl, data)[response_mask]
+        max_kl = valid_reference_kl.max() if valid_reference_kl.numel() else torch.tensor(0.0)
+        actor_log_probs = no_padding_2_padding(actor_logprob_output["log_probs"], data)
+        ref_log_probs = no_padding_2_padding(ref_output["log_probs"], data)
+        logprob_diff = (actor_log_probs - ref_log_probs).abs()[response_mask]
+        max_logprob_diff = logprob_diff.max() if logprob_diff.numel() else torch.tensor(0.0)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            max_kl = max_kl.to(get_device_name())
+            max_logprob_diff = max_logprob_diff.to(get_device_name())
+            torch.distributed.all_reduce(max_kl, op=torch.distributed.ReduceOp.MAX)
+            torch.distributed.all_reduce(max_logprob_diff, op=torch.distributed.ReduceOp.MAX)
+        return TensorDict(
+            {
+                "omniopd_reference_identity_max_kl": max_kl.cpu(),
+                "omniopd_reference_identity_max_logprob_diff": max_logprob_diff.cpu(),
+            },
+            batch_size=[],
+        ).cpu()
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update")
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
         output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def compute_omniopd_policy_fingerprint(
+        self,
+        policy_name: Literal["actor", "reference"],
+    ) -> str:
+        if policy_name not in {"actor", "reference"}:
+            raise ValueError("omniopd fingerprint policy must be actor or reference")
+        worker = self.actor if policy_name == "actor" else self.ref
+        if worker is None:
+            raise ValueError("omniopd reference identity probe requires ActorRolloutRefWorker")
+        module = getattr(worker.engine, "module", None)
+        if module is None:
+            raise ValueError("omniopd fingerprint requires a loaded policy module")
+        local_hasher = hashlib.sha256()
+        for name, parameter in sorted(module.named_parameters(), key=lambda item: item[0]):
+            tensor = parameter.detach().cpu().contiguous()
+            local_hasher.update(name.encode("utf-8"))
+            local_hasher.update(str(tensor.dtype).encode("utf-8"))
+            local_hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
+            local_hasher.update(tensor.view(-1).view(torch.uint8).numpy().tobytes())
+        local_digest = local_hasher.hexdigest()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            gathered_digests = [None for _ in range(torch.distributed.get_world_size())]
+            torch.distributed.all_gather_object(gathered_digests, local_digest)
+        else:
+            gathered_digests = [local_digest]
+        global_hasher = hashlib.sha256()
+        for rank, digest in enumerate(gathered_digests):
+            global_hasher.update(str(rank).encode("utf-8"))
+            global_hasher.update(str(digest).encode("utf-8"))
+        return global_hasher.hexdigest()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):

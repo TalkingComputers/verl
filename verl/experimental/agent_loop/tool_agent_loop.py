@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import copy
 import json
 import logging
 import os
+from collections.abc import Mapping
 from enum import Enum
 from typing import Any, Optional
 from uuid import uuid4
@@ -44,6 +46,16 @@ SPEC_DECODE_EXTRA_KEYS = (
     "spec_num_accepted_tokens",
     "spec_num_verify_steps",
 )
+
+
+def serialize_omniopd_value(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", exclude_none=True)
+    if isinstance(value, Mapping):
+        return {str(key): serialize_omniopd_value(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [serialize_omniopd_value(item) for item in value]
+    return value
 
 
 class AgentState(Enum):
@@ -94,6 +106,16 @@ class AgentData:
 
         # Extra fields for dynamic addition, e.g., tool session data
         self.extra_fields: dict[str, Any] = {}
+        self.omniopd_capture_enabled = False
+        self.omniopd_include_tool_results = True
+        self.omniopd_transcript_messages: list[Any] = []
+        self.omniopd_assistant_turn_spans: list[dict[str, Any]] = []
+        self.omniopd_message_snapshots: list[list[Any]] = []
+        self.omniopd_assistant_messages: list[Any] = []
+        self.omniopd_tool_result_messages: list[list[Any]] = []
+        self.omniopd_active_tool_schemas: list[Any] = []
+        self.omniopd_all_tool_schemas: list[Any] = []
+        self.omniopd_response_role_mask: list[str] = []
 
 
 @register("tool_agent")
@@ -146,6 +168,12 @@ class ToolAgentLoop(AgentLoopBase):
             request_id=request_id,
             tools_kwargs=tools_kwargs,
         )
+        agent_data.omniopd_capture_enabled = bool(kwargs.get("capture_omniopd_prefix_context", False))
+        if agent_data.omniopd_capture_enabled:
+            agent_context = self.config.distillation.omniopd.agent_context
+            agent_data.omniopd_include_tool_results = bool(agent_context.include_tool_results)
+            agent_data.omniopd_transcript_messages = copy.deepcopy(messages)
+            agent_data.omniopd_all_tool_schemas = copy.deepcopy(self.tool_schemas)
 
         # Per-sample tool selection: filter global tools by extra_info.tool_selection
         extra_info = kwargs.get("extra_info", {}) or {}
@@ -159,6 +187,8 @@ class ToolAgentLoop(AgentLoopBase):
         else:
             agent_data._active_tools = self.tools
             agent_data._active_tool_schemas = self.tool_schemas
+        if agent_data.omniopd_capture_enabled:
+            agent_data.omniopd_active_tool_schemas = copy.deepcopy(agent_data._active_tool_schemas)
 
         # State machine loop
         state = AgentState.PENDING
@@ -183,6 +213,7 @@ class ToolAgentLoop(AgentLoopBase):
             multi_modal_data["videos"] = agent_data.video_data
         if agent_data.audio_data is not None:
             multi_modal_data["audios"] = agent_data.audio_data
+        self.finalize_omniopd_capture(agent_data)
 
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
@@ -205,6 +236,100 @@ class ToolAgentLoop(AgentLoopBase):
         output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
         return output
 
+    def capture_omniopd_assistant_turn(
+        self,
+        agent_data: AgentData,
+        message_snapshot: list[Any],
+        start_token: int,
+        end_token: int,
+        assistant_content: str,
+    ) -> None:
+        if not agent_data.omniopd_capture_enabled or end_token <= start_token:
+            return
+        assistant_message = self._build_assistant_message(assistant_content, agent_data)
+        role = "assistant_tool_call" if agent_data.tool_calls else "assistant_text"
+        agent_data.omniopd_assistant_turn_spans.append(
+            {"start_token": start_token, "end_token": end_token, "role": role}
+        )
+        agent_data.omniopd_message_snapshots.append(copy.deepcopy(message_snapshot))
+        agent_data.omniopd_assistant_messages.append(copy.deepcopy(assistant_message))
+        agent_data.omniopd_transcript_messages.append(copy.deepcopy(assistant_message))
+        self.set_omniopd_response_roles(agent_data, start_token, end_token, role)
+
+    def capture_omniopd_tool_results(
+        self,
+        agent_data: AgentData,
+        tool_messages: list[dict[str, Any]],
+        start_token: int,
+        end_token: int,
+    ) -> None:
+        if not agent_data.omniopd_capture_enabled:
+            return
+        serialized_messages = copy.deepcopy(tool_messages)
+        agent_data.omniopd_tool_result_messages.append(serialized_messages)
+        if agent_data.omniopd_include_tool_results:
+            agent_data.omniopd_transcript_messages.extend(copy.deepcopy(tool_messages))
+        self.set_omniopd_response_roles(agent_data, start_token, end_token, "tool_response")
+
+    def set_omniopd_response_roles(
+        self,
+        agent_data: AgentData,
+        start_token: int,
+        end_token: int,
+        role: str,
+    ) -> None:
+        if end_token <= start_token:
+            return
+        covered_tokens = len(agent_data.omniopd_response_role_mask)
+        if covered_tokens < start_token:
+            raise ValueError(
+                f"omniopd response role mask covers {covered_tokens} tokens but the next captured span starts at "
+                f"token {start_token}; an intermediate response segment was not captured"
+            )
+        for role_index in range(start_token, end_token):
+            if role_index < len(agent_data.omniopd_response_role_mask):
+                agent_data.omniopd_response_role_mask[role_index] = role
+            else:
+                agent_data.omniopd_response_role_mask.append(role)
+
+    def finalize_omniopd_capture(self, agent_data: AgentData) -> None:
+        if not agent_data.omniopd_capture_enabled:
+            return
+        response_length = min(len(agent_data.response_mask), self.response_length)
+        covered_tokens = len(agent_data.omniopd_response_role_mask)
+        if covered_tokens < response_length:
+            raise ValueError(
+                f"omniopd response role mask covers {covered_tokens} of {response_length} response tokens; "
+                "a trailing response segment was not captured"
+            )
+        spans = []
+        snapshots = []
+        assistant_messages = []
+        for span, snapshot, assistant_message in zip(
+            agent_data.omniopd_assistant_turn_spans,
+            agent_data.omniopd_message_snapshots,
+            agent_data.omniopd_assistant_messages,
+            strict=True,
+        ):
+            start_token = int(span["start_token"])
+            end_token = min(int(span["end_token"]), response_length)
+            if start_token >= response_length or end_token <= start_token:
+                continue
+            spans.append({**span, "start_token": start_token, "end_token": end_token})
+            snapshots.append(snapshot)
+            assistant_messages.append(assistant_message)
+        agent_data.extra_fields.update(
+            {
+                "omniopd_assistant_turn_spans": serialize_omniopd_value(spans),
+                "omniopd_message_snapshots": serialize_omniopd_value(snapshots),
+                "omniopd_assistant_messages": serialize_omniopd_value(assistant_messages),
+                "omniopd_tool_result_messages": serialize_omniopd_value(agent_data.omniopd_tool_result_messages),
+                "omniopd_active_tool_schemas": serialize_omniopd_value(agent_data.omniopd_active_tool_schemas),
+                "omniopd_all_tool_schemas": serialize_omniopd_value(agent_data.omniopd_all_tool_schemas),
+                "omniopd_response_role_mask": list(agent_data.omniopd_response_role_mask[:response_length]),
+            }
+        )
+
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
         """Handle the pending state: prepare the prompt and start generation."""
         schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
@@ -226,6 +351,9 @@ class ToolAgentLoop(AgentLoopBase):
         self, agent_data: AgentData, sampling_params: dict[str, Any], ignore_termination: bool = False
     ) -> AgentState:
         """Handle the generating state: generate model response and check for tool calls."""
+        omniopd_message_snapshot = copy.deepcopy(agent_data.omniopd_transcript_messages)
+        omniopd_start_token = len(agent_data.response_mask)
+        agent_data.tool_calls = []
         # Inject tool parser stop tokens so generation halts after each tool call
         if self.tool_parser.stop_token_ids:
             stop_token_ids = list(set((sampling_params.get("stop_token_ids") or []) + self.tool_parser.stop_token_ids))
@@ -282,19 +410,48 @@ class ToolAgentLoop(AgentLoopBase):
         if output.routed_experts is not None:
             agent_data.routed_experts = output.routed_experts
 
-        # Check termination conditions
-        if not ignore_termination and len(agent_data.response_mask) >= self.response_length:
-            return AgentState.TERMINATED
-        if self.max_assistant_turns and agent_data.assistant_turns >= self.max_assistant_turns:
-            return AgentState.TERMINATED
-        if self.max_user_turns and agent_data.user_turns >= self.max_user_turns:
-            return AgentState.TERMINATED
-
-        # Extract tool calls (use per-sample tools if routed)
+        # Refresh per-turn tool calls before any capture path can read them.
         active_tools = getattr(agent_data, "_active_tools", self.tools)
         tools = [tool.tool_schema for tool in active_tools.values()]
         assistant_content, agent_data.tool_calls = await self.tool_parser.extract_tool_calls(
             agent_data.response_ids, tools
+        )
+
+        # Check termination conditions
+        if not ignore_termination and len(agent_data.response_mask) >= self.response_length:
+            self.capture_omniopd_assistant_turn(
+                agent_data,
+                omniopd_message_snapshot,
+                omniopd_start_token,
+                len(agent_data.response_mask),
+                assistant_content,
+            )
+            return AgentState.TERMINATED
+        if self.max_assistant_turns and agent_data.assistant_turns >= self.max_assistant_turns:
+            self.capture_omniopd_assistant_turn(
+                agent_data,
+                omniopd_message_snapshot,
+                omniopd_start_token,
+                len(agent_data.response_mask),
+                assistant_content,
+            )
+            return AgentState.TERMINATED
+        if self.max_user_turns and agent_data.user_turns >= self.max_user_turns:
+            self.capture_omniopd_assistant_turn(
+                agent_data,
+                omniopd_message_snapshot,
+                omniopd_start_token,
+                len(agent_data.response_mask),
+                assistant_content,
+            )
+            return AgentState.TERMINATED
+
+        self.capture_omniopd_assistant_turn(
+            agent_data,
+            omniopd_message_snapshot,
+            omniopd_start_token,
+            len(agent_data.response_mask),
+            assistant_content,
         )
         if self.enable_continuous_token:
             agent_data.messages.append(self._build_assistant_message(assistant_content, agent_data))
@@ -309,6 +466,7 @@ class ToolAgentLoop(AgentLoopBase):
         add_messages: list[dict[str, Any]] = []
         new_images_this_turn: list[Any] = []  # Local variable instead of agent_data attribute
         previous_messages = list(agent_data.messages)
+        omniopd_start_token = len(agent_data.response_mask)
 
         tasks = []
         tool_call_names = []
@@ -384,12 +542,13 @@ class ToolAgentLoop(AgentLoopBase):
                 agent_data.response_logprobs if agent_data.response_logprobs else None,
                 tools=schemas,
             )
-            if len(response_mask) >= self.response_length:
-                return AgentState.TERMINATED
             agent_data.prompt_ids = merge_result.token_ids
             agent_data.response_mask = response_mask
             if agent_data.response_logprobs:
                 agent_data.response_logprobs = response_logprobs or []
+            self.capture_omniopd_tool_results(agent_data, add_messages, omniopd_start_token, len(response_mask))
+            if len(response_mask) >= self.response_length:
+                return AgentState.TERMINATED
             agent_data.user_turns += 1
             return AgentState.GENERATING
         elif self.tool_parser_name == "gpt-oss":
@@ -440,6 +599,12 @@ class ToolAgentLoop(AgentLoopBase):
         agent_data.response_mask += [0] * len(response_ids)
         if agent_data.response_logprobs:
             agent_data.response_logprobs += [0.0] * len(response_ids)
+        self.capture_omniopd_tool_results(
+            agent_data,
+            add_messages,
+            omniopd_start_token,
+            omniopd_start_token + len(response_ids),
+        )
         agent_data.user_turns += 1
         return AgentState.GENERATING
 

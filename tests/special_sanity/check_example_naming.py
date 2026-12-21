@@ -105,6 +105,8 @@ DEFAULT_IGNORE_FILES = (
     # folding ``_multi_rs`` into a ROLLOUT_SERVER env-var toggle rather than
     # in this PR.
     "examples/rollout_correction/run_qwen2_5_7b_fsdp_multi_rs.sh",
+    "examples/on_policy_distillation_trainer/run_omniopd_reproduction.sh",
+    "examples/on_policy_distillation_trainer/run_omniopd_benchmark.sh",
 )
 
 

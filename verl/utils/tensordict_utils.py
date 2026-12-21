@@ -911,8 +911,18 @@ def maybe_fix_3d_position_ids(data: TensorDict):
     # note for tensordict with pickle/unpickle. nested tensor in tensordict after consolidate and pickle/unpickle
     # will incur indexing error for ragged tensor. This only happens when using 3D position ids in VLMs.
     # This is likely a bug in tensordict. As a workaround, we manually set _ragged_index.
+    #
+    # Only channels-first (batch, channels, seq) buffers need the fix: their
+    # values buffer is (channels, total_tokens), so a reset ragged_idx of 1 is
+    # provably wrong (values.shape[0] != offsets[-1]). Channels-last
+    # (batch, seq, channels) M-RoPE rows are genuine ragged_idx=1 nested
+    # tensors whose values buffer is (total_tokens, channels); stamping
+    # ragged_idx=2 on those corrupts the metadata and breaks unbind/chunking.
     if "position_ids" in data.keys() and data["position_ids"].dim() == 3 and data["position_ids"].is_nested:
-        data["position_ids"]._ragged_idx = 2
+        position_ids = data["position_ids"]
+        total_tokens = int(position_ids.offsets()[-1].item())
+        if position_ids.values().shape[0] != total_tokens:
+            position_ids._ragged_idx = 2
 
 
 def list_of_dict_to_tensordict(list_of_dicts: list[dict[str, Any]]) -> TensorDict:

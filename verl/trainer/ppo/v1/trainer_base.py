@@ -36,6 +36,20 @@ from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.agent_loop import AgentLoopManager
+from verl.experimental.omniopd.tq_payload import OmniOPDAsyncRunner, compute_omniopd_metrics
+from verl.experimental.omniopd.trainer_branch import (
+    build_omniopd_required_metadata_keys,
+    create_omniopd_rollout_builder,
+    run_omniopd_after_sample,
+)
+from verl.experimental.omniopd.trainer_validation import (
+    get_worker_policy_fingerprint,
+    has_initial_actor_reference_policy_config,
+    is_omniopd_enabled,
+    load_omniopd_checkpoint_metadata,
+    validate_omniopd_trainer_config,
+    write_omniopd_checkpoint_metadata,
+)
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
@@ -45,7 +59,14 @@ from verl.single_controller.ray import (
     ResourcePoolManager,
     create_colocated_worker_cls,
 )
-from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.distillation import (
+    DistillationLogitsMode,
+    get_distillation_loss_settings,
+    is_distillation_enabled,
+    need_distillation_teacher_pool,
+    need_omniopd_colocated_reference_policy,
+    need_sampled_reference_logprobs,
+)
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
@@ -64,7 +85,6 @@ from verl.trainer.ppo.utils import (
     create_rl_sampler,
     need_critic,
     need_reference_policy,
-    need_teacher_policy,
 )
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer
 from verl.trainer.ppo.v1.utils import compute_advantage_for_multi_trajectories
@@ -108,8 +128,20 @@ class PPOTrainer(ABC):
     def __init__(self, config: DictConfig):
         self.config = config
         self.use_critic = need_critic(self.config)
-        self.use_reference_policy = need_reference_policy(self.config)
-        self.use_teacher_policy = need_teacher_policy(self.config)
+        self.use_reference_policy = need_sampled_reference_logprobs(self.config)
+        self.use_teacher_policy = need_distillation_teacher_pool(self.config)
+        self.distillation_loss_settings = (
+            get_distillation_loss_settings(self.config.distillation.distillation_loss.loss_mode)
+            if is_distillation_enabled(self.config.get("distillation"))
+            else None
+        )
+        self.omniopd_rollout_builder = None
+        self.omniopd_async_runner: OmniOPDAsyncRunner | None = None
+        self.omniopd_reference_identity_proven = False
+        self.omniopd_resumed_from_checkpoint = False
+        self.omniopd_initial_actor_fingerprint: str | None = None
+        self.omniopd_reference_fingerprint: str | None = None
+        self.use_sampled_reference_logprobs = self.use_reference_policy
         if self.config.algorithm.use_kl_in_reward:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(self.config.algorithm.kl_ctrl)
 
@@ -256,10 +288,41 @@ class PPOTrainer(ABC):
                 config=self.config,
                 resource_pool=teacher_resource_pool,
             )
-            self.distillation_config: DistillationConfig = omega_conf_to_dataclass(self.config.distillation)
         else:
             self.teacher_model_manager = None
-            self.distillation_config = None
+        self.distillation_config: DistillationConfig | None = (
+            omega_conf_to_dataclass(self.config.distillation)
+            if is_distillation_enabled(self.config.get("distillation"))
+            else None
+        )
+        if self.distillation_config is not None:
+            self.distillation_config.distillation_loss.loss_settings = self.distillation_loss_settings
+
+        has_colocated_reference_policy = is_omniopd_enabled(self.config) and actor_role == Role.ActorRolloutRef
+        if is_omniopd_enabled(self.config) and not has_colocated_reference_policy:
+            raise ValueError("omniopd_chunk requires ActorRolloutRefWorker")
+        has_initial_actor_reference_policy = has_initial_actor_reference_policy_config(self.config)
+        actor_dp_size = self._get_actor_dp_size()
+        required_batch_multiple = self._get_required_batch_multiple(actor_dp_size, current_step=0)
+        if self.distillation_loss_settings is not None:
+            validate_omniopd_trainer_config(
+                self.config,
+                self.distillation_loss_settings,
+                has_actor_rollout_ref_worker=has_colocated_reference_policy,
+                has_initial_actor_reference_policy=has_initial_actor_reference_policy,
+                actor_dp_size=actor_dp_size,
+                required_batch_multiple=required_batch_multiple,
+            )
+        if is_omniopd_enabled(self.config):
+            self.omniopd_async_runner = OmniOPDAsyncRunner()
+            self.omniopd_rollout_builder = create_omniopd_rollout_builder(
+                self.config,
+                self.tokenizer,
+                self.get_teacher_client() if self.use_teacher_policy else None,
+                loss_settings=self.distillation_loss_settings,
+                has_colocated_reference_policy=has_colocated_reference_policy,
+                has_initial_actor_reference_policy=has_initial_actor_reference_policy,
+            )
 
         # 9. initialize agent loop manager
         self.llm_server_manager: LLMServerManager = LLMServerManager.create(
@@ -298,6 +361,11 @@ class PPOTrainer(ABC):
         """Get the handles of reward loop workers."""
         return self.reward_loop_manager.reward_loop_worker_handles
 
+    def _close_omniopd_async_runner(self) -> None:
+        if self.omniopd_async_runner is not None:
+            self.omniopd_async_runner.close()
+            self.omniopd_async_runner = None
+
     def fit(self, agent_loop_manager: AgentLoopManager):
         """Fit the trainer with the agent loop manager.
 
@@ -327,6 +395,7 @@ class PPOTrainer(ABC):
             self.logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
                 self._shutdown_dump_executor()
+                self._close_omniopd_async_runner()
                 return
 
         current_epoch = self.global_steps // len(self.train_dataloader)
@@ -351,20 +420,26 @@ class PPOTrainer(ABC):
 
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
-                self.on_step_begin()
+                try:
+                    self.on_step_begin()
 
-                self._start_profiling()
-                batch = self.step(metrics, self.timing_raw)
-                self._stop_profiling()
+                    self._start_profiling()
+                    batch = self.step(metrics, self.timing_raw)
+                    self._stop_profiling()
 
-                # 2. save checkpoint
-                if self.config.trainer.save_freq > 0 and (
-                    is_last_step or self.global_steps % self.config.trainer.save_freq == 0
-                ):
-                    with marked_timer("save_checkpoint", self.timing_raw, color="green"):
-                        self._save_checkpoint()
+                    # 2. save checkpoint
+                    if self.config.trainer.save_freq > 0 and (
+                        is_last_step or self.global_steps % self.config.trainer.save_freq == 0
+                    ):
+                        with marked_timer("save_checkpoint", self.timing_raw, color="green"):
+                            self._save_checkpoint()
 
-                self.on_step_end()
+                    self.on_step_end()
+                except BaseException:
+                    self._shutdown_dump_executor()
+                    self._close_omniopd_async_runner()
+                    progress_bar.close()
+                    raise
 
             # 4. validate
             if self.config.trainer.test_freq > 0 and (
@@ -379,11 +454,24 @@ class PPOTrainer(ABC):
                 metrics.update(val_metrics)
 
             # 5. record metrics
-            self._compute_metrics(batch, metrics, self.timing_raw, global_steps=self.global_steps, epoch=current_epoch)
+            self._compute_metrics(
+                batch,
+                metrics,
+                self.timing_raw,
+                global_steps=self.global_steps,
+                epoch=current_epoch,
+            )
+            if self.omniopd_rollout_builder is not None:
+                compute_omniopd_metrics(
+                    batch=batch,
+                    metrics=metrics,
+                    global_steps=self.global_steps,
+                    epoch=current_epoch,
+                )
 
             # 6. dump rollout generations if enabled
             rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-            if rollout_data_dir:
+            if rollout_data_dir and self.omniopd_rollout_builder is None:
                 self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
 
             # 7. cleanup transfer queue
@@ -395,6 +483,7 @@ class PPOTrainer(ABC):
             current_epoch = (self.global_steps - 1) // len(self.train_dataloader)
             if is_last_step:
                 self._shutdown_dump_executor()
+                self._close_omniopd_async_runner()
                 pprint(f"Final validation metrics: {last_val_metrics}")
                 progress_bar.close()
                 return
@@ -402,6 +491,7 @@ class PPOTrainer(ABC):
         self.on_train_end()
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
+        self._close_omniopd_async_runner()
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         # 1. add batch to generate
@@ -418,6 +508,18 @@ class PPOTrainer(ABC):
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
             self.on_sample_end()
+
+        if self.omniopd_rollout_builder is not None:
+            return run_omniopd_after_sample(
+                trainer=self,
+                batch=batch,
+                metrics=metrics,
+                timing_raw=timing_raw,
+                rollout_builder=self.omniopd_rollout_builder,
+                async_runner=self.omniopd_async_runner,
+                teacher_key=self.config.distillation.get("teacher_key", None),
+                required_metadata_keys=build_omniopd_required_metadata_keys(self.config),
+            )
 
         # 3. [OPTIONAL] compute reward score with colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None:
@@ -582,7 +684,11 @@ class PPOTrainer(ABC):
             lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
         ref_in_actor = lora_rank > 0 or config.actor_rollout_ref.model.get("lora_adapter_path") is not None
 
-        role = Role.ActorRolloutRef if need_reference_policy(config) and not ref_in_actor else Role.ActorRollout
+        role = (
+            Role.ActorRolloutRef
+            if need_omniopd_colocated_reference_policy(config) or (need_reference_policy(config) and not ref_in_actor)
+            else Role.ActorRollout
+        )
         self.role_worker_mapping[role] = ray.remote(ActorRolloutRefWorker)
         self.mapping[role] = "global_pool"
 
@@ -613,7 +719,7 @@ class PPOTrainer(ABC):
             self.mapping[Role.RewardModel] = "global_pool"
 
         distillation_config = config.get("distillation")
-        if is_distillation_enabled(distillation_config):
+        if need_distillation_teacher_pool(config):
             if distillation_config.n_gpus_per_node <= 0:
                 raise ValueError("config.distillation.n_gpus_per_node must be greater than 0")
             if distillation_config.nnodes <= 0:
@@ -659,6 +765,12 @@ class PPOTrainer(ABC):
             local_path=os.path.join(global_step_folder, "actor"),
             del_local_after_load=self.config.trainer.del_local_ckpt_after_load,
         )
+        if is_omniopd_enabled(self.config):
+            (
+                self.omniopd_initial_actor_fingerprint,
+                self.omniopd_reference_fingerprint,
+            ) = load_omniopd_checkpoint_metadata(global_step_folder)
+            self.omniopd_resumed_from_checkpoint = True
 
         # 3. load critic checkpoint
         if self.use_critic:
@@ -727,6 +839,25 @@ class PPOTrainer(ABC):
         local_mkdir_safe(local_global_step_folder)
         dataloader_local_path = os.path.join(local_global_step_folder, "data.pt")
         torch.save(self.train_dataloader.state_dict(), dataloader_local_path)
+        if is_omniopd_enabled(self.config):
+            initial_actor_fingerprint = getattr(self, "omniopd_initial_actor_fingerprint", None)
+            if not initial_actor_fingerprint:
+                raise ValueError("omniopd checkpoint save requires completed reference identity proof")
+            current_reference_fingerprint = get_worker_policy_fingerprint(self.actor_rollout_wg, "reference")
+            if current_reference_fingerprint != initial_actor_fingerprint:
+                raise ValueError("omniopd reference policy must match the initial actor fingerprint")
+            hdfs_global_step_folder = (
+                None
+                if self.config.trainer.default_hdfs_dir is None
+                else os.path.join(self.config.trainer.default_hdfs_dir, f"global_step_{self.global_steps}")
+            )
+            write_omniopd_checkpoint_metadata(
+                local_global_step_folder=local_global_step_folder,
+                hdfs_global_step_folder=hdfs_global_step_folder,
+                global_step=self.global_steps,
+                initial_actor_fingerprint=initial_actor_fingerprint,
+                reference_fingerprint=current_reference_fingerprint,
+            )
 
         # write latest checkpointed iteration tracker for atomic resume
         actor_ckpt_cfg = self.config.actor_rollout_ref.actor.get("checkpoint", {})
@@ -1174,9 +1305,19 @@ class PPOTrainer(ABC):
         positions = torch.arange(width, device=lengths.device).unsqueeze(0)
         return (positions < lengths.unsqueeze(1)).to(torch.int64)
 
-    def _get_required_batch_multiple(self, dp_size: int) -> int:
+    def _get_actor_dp_size(self) -> int:
+        role, worker_group = "actor", self.actor_rollout_wg
+        if role not in worker_group._dispatch_info:
+            dp_rank_mapping = worker_group._query_dispatch_info(role)
+            worker_group._dispatch_info[role] = dp_rank_mapping
+        else:
+            dp_rank_mapping = worker_group._dispatch_info[role]
+        return max(dp_rank_mapping) + 1
+
+    def _get_required_batch_multiple(self, dp_size: int, current_step: int | None = None) -> int:
         """Return the global batch multiple required by downstream train steps(e.g. critics, actors)."""
         required_multiple = dp_size
+        effective_step = self.global_steps if current_step is None else current_step
 
         # If enabled with critic training, the batch should align with critic PPO mini-batches.
         if self.use_critic:
@@ -1185,7 +1326,7 @@ class PPOTrainer(ABC):
             required_multiple = math.lcm(required_multiple, critic_global_mini_batch_size)
 
         # If there is an actor update, the batch should align with actor PPO mini-batches too.
-        if self.config.trainer.critic_warmup <= self.global_steps:
+        if self.config.trainer.critic_warmup <= effective_step:
             actor_global_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
             actor_global_mini_batch_size *= self.config.actor_rollout_ref.rollout.n
             required_multiple = math.lcm(required_multiple, actor_global_mini_batch_size)
@@ -1196,13 +1337,7 @@ class PPOTrainer(ABC):
     def _balance_batch(self, batch: KVBatchMeta, metrics, logging_prefix="global_seqlen", keep_minibatch=False):
         """Reorder the data on single controller such that each dp rank gets similar total tokens."""
         # get actor dp size
-        role, worker_group = "actor", self.actor_rollout_wg
-        if role not in worker_group._dispatch_info:
-            dp_rank_mapping = worker_group._query_dispatch_info(role)
-            worker_group._dispatch_info[role] = dp_rank_mapping
-        else:
-            dp_rank_mapping = worker_group._dispatch_info[role]
-        dp_size = max(dp_rank_mapping) + 1
+        dp_size = self._get_actor_dp_size()
 
         # Upsampling the batch with padding sequences
         batch_multiple = self._get_required_batch_multiple(dp_size)
@@ -1419,13 +1554,16 @@ class PPOTrainer(ABC):
         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
             self.config.actor_rollout_ref.actor.entropy_coeff != 0.0
         )
-        distillation_use_topk = (
-            self.distillation_config.distillation_loss.loss_settings.use_topk
-            if is_distillation_enabled(self.config.get("distillation"))
-            else False
-        )
+        if is_distillation_enabled(self.config.get("distillation")):
+            loss_settings = self.distillation_loss_settings
+            distillation_logits_mode = loss_settings.logits_mode.value
+            distillation_use_topk = loss_settings.use_topk
+        else:
+            distillation_logits_mode = DistillationLogitsMode.NONE.value
+            distillation_use_topk = False
         extra_info = {
             "calculate_entropy": calculate_entropy,
+            "distillation_logits_mode": distillation_logits_mode,
             "distillation_use_topk": distillation_use_topk,
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
@@ -1447,17 +1585,17 @@ class PPOTrainer(ABC):
     def _compute_metrics(self, batch: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
         # 1. collect necessary fields from TransferQueue for computing metrics
         non_padding_mask = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
+        skip_reward_metrics = self.omniopd_rollout_builder is not None and not bool(
+            self.config.distillation.distillation_loss.use_task_rewards
+        )
         fields = [
             "prompts",
             "responses",
             "response_mask",
-            "values",
-            "advantages",
-            "returns",
-            "rm_scores",
-            "token_level_rewards",
             "num_turns",
         ]
+        if not skip_reward_metrics:
+            fields.extend(["values", "advantages", "returns", "rm_scores", "token_level_rewards"])
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
         num_turns = np.array(data.pop("num_turns").tolist())
         prompt_length = data["prompts"].offsets().diff()
@@ -1481,9 +1619,10 @@ class PPOTrainer(ABC):
             spec_verifies = [extra_field["spec_num_verify_steps"] for extra_field in extra_fields]
 
         data = data.to_padded_tensor()
-        data["token_level_scores"] = data["rm_scores"]
-        if "token_level_rewards" not in data:
-            data["token_level_rewards"] = data["rm_scores"]
+        if not skip_reward_metrics:
+            data["token_level_scores"] = data["rm_scores"]
+            if "token_level_rewards" not in data:
+                data["token_level_rewards"] = data["rm_scores"]
         data["prompt_length"] = prompt_length.float()
         data["response_length"] = response_length.float()
         batch = DataProto(batch=data, meta_info={"global_token_num": global_token_num})
@@ -1491,12 +1630,14 @@ class PPOTrainer(ABC):
 
         # 2. compute metrics
         metrics.update({"training/global_step": global_steps, "training/epoch": epoch})
-        metrics.update(compute_data_metrics(batch=metrics_batch, use_critic=self.use_critic))
+        if not skip_reward_metrics:
+            metrics.update(compute_data_metrics(batch=metrics_batch, use_critic=self.use_critic))
         metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
         n_gpus = self.resource_pool_manager.get_n_gpus()
         metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
         gradient_norm = metrics.get("actor/grad_norm", None)
-        metrics.update(compute_variance_proxy_metrics(batch=metrics_batch, gradient_norm=gradient_norm))
+        if not skip_reward_metrics:
+            metrics.update(compute_variance_proxy_metrics(batch=metrics_batch, gradient_norm=gradient_norm))
 
         # 3. other auxiliary metrics
         if non_padding_mask.any():

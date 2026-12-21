@@ -48,7 +48,11 @@ from transformers import AutoProcessor, AutoTokenizer
 from verl.experimental.agent_loop.utils import resolve_config_path
 from verl.protocol import DataProto
 from verl.tools.tool_registry import load_all_tools
-from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.distillation import (
+    need_agent_loop_teacher_logprobs,
+    need_omniopd_rollout_verification,
+    need_streaming_reward_score,
+)
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.model import compute_position_id_with_mask
@@ -144,6 +148,12 @@ class AgentLoopOutput(BaseModel):
             output["teacher_ids"] = teacher_ids
         if teacher_logprobs is not None:
             output["teacher_logprobs"] = teacher_logprobs
+
+        # Promote OmniOPD message-span capture to top-level fields so the
+        # TransferQueue path persists them where OmniOPDMetadata.from_tq_row reads.
+        omniopd_keys = [key for key in output["extra_fields"] if key.startswith("omniopd_")]
+        for key in omniopd_keys:
+            output[key] = output["extra_fields"].pop(key)
         return output
 
 
@@ -510,8 +520,13 @@ class AgentLoopWorker:
         self.mm_processor_kwargs = config.data.get("mm_processor_kwargs", {})
 
         # Online policy distillation
-        self.distillation_enabled = is_distillation_enabled(config.distillation)
-        if self.distillation_enabled:
+        self.use_agent_loop_teacher_logprobs = need_agent_loop_teacher_logprobs(config.distillation)
+        self.capture_omniopd_prefix_context = False
+        self.need_streaming_reward_score = need_streaming_reward_score(config)
+        if need_omniopd_rollout_verification(config):
+            agent_context = config.distillation.omniopd.agent_context
+            self.capture_omniopd_prefix_context = str(agent_context.mode) == "message_spans"
+        if self.use_agent_loop_teacher_logprobs:
             from verl.experimental.teacher_loop.teacher_manager import AsyncTeacherLLMServerManager
 
             self.teacher_key: str = config.distillation.teacher_key
@@ -637,6 +652,8 @@ class AgentLoopWorker:
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
+            if self.capture_omniopd_prefix_context and not validate:
+                kwargs["capture_omniopd_prefix_context"] = True
             sample_sampling_params = dict(sampling_params)
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                 apply_greedy_sampling_params(sample_sampling_params)
@@ -685,7 +702,9 @@ class AgentLoopWorker:
                 tools=ToolListWrap(self.tools),
             )
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-            return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
+            # agent_name is consumed by this method's signature; pass it back through so
+            # postprocess payloads (e.g. TransferQueue row fields) retain the agent identity.
+            return await self._agent_loop_postprocess(output, trajectory["validate"], agent_name=agent_name, **kwargs)
 
     def _pad_token_ids(
         self,
@@ -811,7 +830,8 @@ class AgentLoopWorker:
                 output.multi_modal_data.get("audios") if output.multi_modal_data else None
             ),
         )
-        await self._compute_score([output], kwargs=kwargs)
+        if validate or self.need_streaming_reward_score:
+            await self._compute_score([output], kwargs=kwargs)
         await self._compute_teacher_logprobs(
             output,
             prompt_ids=output.prompt_ids,
@@ -1006,21 +1026,21 @@ class AgentLoopWorker:
         sample_kwargs: Optional[dict[str, Any]] = None,
     ) -> None:
         """Compute teacher logprobs for single sample."""
-        if self.distillation_enabled and not validate:
-            routing_key = None
-            if sample_kwargs is not None:
-                routing_value = sample_kwargs.get(self.teacher_key)
-                if routing_value is not None:
-                    # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
-                    routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
-            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
-                sequence_ids=prompt_ids + response_ids,
-                multi_modal_data=output.multi_modal_data,
-                mm_processor_kwargs=output.mm_processor_kwargs,
-                routing_key=routing_key,
-            )
-            output.extra_fields["teacher_ids"] = teacher_ids
-            output.extra_fields["teacher_logprobs"] = teacher_logprobs
+        if validate or not self.use_agent_loop_teacher_logprobs:
+            return
+        routing_key = None
+        if sample_kwargs is not None:
+            routing_value = sample_kwargs.get(self.teacher_key)
+            if routing_value is not None:
+                routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
+        teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+            sequence_ids=prompt_ids + response_ids,
+            multi_modal_data=output.multi_modal_data,
+            mm_processor_kwargs=output.mm_processor_kwargs,
+            routing_key=routing_key,
+        )
+        output.extra_fields["teacher_ids"] = teacher_ids
+        output.extra_fields["teacher_logprobs"] = teacher_logprobs
 
     def _postprocess(
         self,
@@ -1069,7 +1089,7 @@ class AgentLoopWorker:
         non_tensor_batch = {
             "__num_turns__": np.array([input.num_turns for input in inputs], dtype=np.int32),
         }
-        if self.reward_loop_worker_handles is None and input_non_tensor_batch:
+        if input_non_tensor_batch:
             non_tensor_batch.update(input_non_tensor_batch)
 
         # add reward_extra_info to non_tensor_batch

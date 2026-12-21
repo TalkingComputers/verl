@@ -20,6 +20,7 @@ from verl.utils.import_utils import load_extern_object
 
 # Path to the test module
 TEST_MODULE_PATH = os.path.join(os.path.dirname(__file__), "_test_module.py")
+DATACLASS_ANNOTATIONS_MODULE_PATH = os.path.join(os.path.dirname(__file__), "dataclass_annotations_module.py")
 
 
 def test_load_extern_object_class():
@@ -59,6 +60,40 @@ def test_load_extern_object_constant():
     # Verify the constant was loaded correctly
     assert constant is not None
     assert constant == "test_constant_value"
+
+
+def test_load_extern_object_dataclass_with_postponed_annotations():
+    """Modules using @dataclass under `from __future__ import annotations` must load.
+
+    Dataclass creation resolves the defining module through sys.modules, so the
+    loader has to register the module before executing it; otherwise this fails
+    with "'NoneType' object has no attribute '__dict__'". External OmniOPD
+    verifiers and teacher providers commonly use this pattern.
+    """
+    build_assessment = load_extern_object(DATACLASS_ANNOTATIONS_MODULE_PATH, "build_assessment")
+
+    assessment = build_assessment()
+    assert assessment.protocol == 0.5
+    assert assessment.labels == ["clean"]
+
+
+def test_load_module_failure_leaves_no_sys_modules_entry():
+    """A module that raises during exec must not linger in sys.modules."""
+    import sys
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".py", mode="w+", delete=False) as temp_file:
+        temp_file.write("raise RuntimeError('exec failure')\n")
+        temp_path = temp_file.name
+
+    registered_before = set(sys.modules)
+    try:
+        with pytest.raises(RuntimeError):
+            load_extern_object(temp_path, "anything")
+        assert set(sys.modules) == registered_before
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
 
 def test_load_extern_object_nonexistent_file():

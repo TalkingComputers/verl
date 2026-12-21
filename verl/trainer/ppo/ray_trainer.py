@@ -38,7 +38,11 @@ from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, ResourcePoolManager
 from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.config import AlgoConfig
-from verl.trainer.distillation.losses import is_distillation_enabled
+from verl.trainer.distillation.losses import (
+    DistillationTeacherSignal,
+    get_distillation_loss_settings,
+    is_distillation_enabled,
+)
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
@@ -329,6 +333,10 @@ class RayPPOTrainer:
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        if is_distillation_enabled(self.config.get("distillation")):
+            loss_settings = get_distillation_loss_settings(self.config.distillation.distillation_loss.loss_mode)
+            if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+                raise ValueError("omniopd_chunk requires trainer.use_v1=True")
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"

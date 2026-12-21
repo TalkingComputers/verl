@@ -41,7 +41,12 @@ logger = logging.getLogger(__name__)
 
 
 def build_padding_position_ids(source_position_ids: Any, attention_mask: torch.Tensor) -> torch.Tensor:
-    """Build padding position ids with the same rank/prefix shape as the source sample."""
+    """Build padding position ids matching the source sample's M-RoPE layout.
+
+    M-RoPE rows are stored channels-last as (seq, channels) so that jagged
+    collation keeps the ragged dim first (see AgentLoopWorkerTQ); the padding
+    row must mirror that layout with its own (short) sequence length.
+    """
     position_ids = compute_position_id_with_mask(attention_mask.unsqueeze(0)).squeeze(0)
     if not isinstance(source_position_ids, torch.Tensor):
         return position_ids
@@ -50,8 +55,8 @@ def build_padding_position_ids(source_position_ids: Any, attention_mask: torch.T
     if source_position_ids.dim() <= 1:
         return position_ids
 
-    view_shape = (1,) * (source_position_ids.dim() - 1) + (position_ids.size(-1),)
-    return position_ids.reshape(view_shape).expand(*source_position_ids.shape[:-1], -1).clone()
+    channel_count = source_position_ids.shape[-1]
+    return position_ids.unsqueeze(-1).expand(position_ids.size(-1), channel_count).clone()
 
 
 def build_padding_routed_experts(source_routed_experts: Any, seq_len: int) -> torch.Tensor | None:

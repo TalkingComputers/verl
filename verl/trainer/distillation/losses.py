@@ -13,12 +13,15 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Callable, Optional
 
 import torch
+from omegaconf import DictConfig
 from tensordict import TensorDict
 
 from verl.base_config import BaseConfig
+from verl.experimental.omniopd.reference_kl import OMNIOPD_REFERENCE_KL_KEY
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
 from verl.utils.metric import AggregationType, Metric
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
@@ -43,6 +46,18 @@ def is_distillation_enabled(config: Optional[DistillationConfig]) -> bool:
     return config.enabled
 
 
+class DistillationTeacherSignal(str, Enum):
+    SAMPLE_LOGPROB = "sample_logprob"
+    TOPK_LOGPROBS = "topk_logprobs"
+    ROLLOUT_VERIFICATION = "rollout_verification"
+
+
+class DistillationLogitsMode(str, Enum):
+    NONE = "none"
+    TOPK_LOGPROBS = "topk_logprobs"
+    REFERENCE_KL = "reference_kl"
+
+
 @dataclass
 class DistillationLossSettings(BaseConfig):
     """
@@ -55,17 +70,36 @@ class DistillationLossSettings(BaseConfig):
     """
 
     names: str | list[str] = field(default_factory=list)
-    use_topk: bool = False
-    use_estimator: bool = False
+    teacher_signal: DistillationTeacherSignal = DistillationTeacherSignal.SAMPLE_LOGPROB
+    logits_mode: DistillationLogitsMode = DistillationLogitsMode.NONE
+    required_loss_agg_mode: str | None = None
 
     _mutable_fields = {"names"}
 
     def __post_init__(self):
-        self.names = [self.names] if isinstance(self.names, str) else self.names
-        if sum([self.use_topk, self.use_estimator]) != 1:
+        object.__setattr__(self, "names", [self.names] if isinstance(self.names, str) else self.names)
+        try:
+            object.__setattr__(self, "teacher_signal", DistillationTeacherSignal(self.teacher_signal))
+        except ValueError as exc:
             raise ValueError(
-                f"Expected only one of use_estimator, use_topk, but got {self.use_estimator=}, {self.use_topk=}."
-            )
+                "teacher_signal must be one of sample_logprob, topk_logprobs, rollout_verification"
+            ) from exc
+        try:
+            object.__setattr__(self, "logits_mode", DistillationLogitsMode(self.logits_mode))
+        except ValueError as exc:
+            raise ValueError("logits_mode must be one of none, topk_logprobs, reference_kl") from exc
+
+    @property
+    def use_topk(self) -> bool:
+        return self.teacher_signal == DistillationTeacherSignal.TOPK_LOGPROBS
+
+    @property
+    def use_estimator(self) -> bool:
+        return self.teacher_signal == DistillationTeacherSignal.SAMPLE_LOGPROB
+
+    @property
+    def requires_student_logits(self) -> bool:
+        return self.logits_mode != DistillationLogitsMode.NONE
 
 
 DISTILLATION_LOSS_REGISTRY: dict[str, DistillationLossFn] = {}
@@ -106,6 +140,65 @@ def get_distillation_loss_settings(loss_name: str) -> DistillationLossSettings:
     return DISTILLATION_SETTINGS_REGISTRY[loss_name]
 
 
+def need_agent_loop_teacher_logprobs(config: DistillationConfig | None) -> bool:
+    if config is None or not config.enabled:
+        return False
+    loss_settings = get_distillation_loss_settings(config.distillation_loss.loss_mode)
+    return loss_settings.teacher_signal in {
+        DistillationTeacherSignal.SAMPLE_LOGPROB,
+        DistillationTeacherSignal.TOPK_LOGPROBS,
+    }
+
+
+def need_omniopd_rollout_verification(config: Any) -> bool:
+    if hasattr(config, "distillation_loss"):
+        distillation_config = config
+    elif hasattr(config, "get"):
+        distillation_config = config.get("distillation")
+    else:
+        distillation_config = config
+    if distillation_config is None or not distillation_config.enabled:
+        return False
+    loss_settings = get_distillation_loss_settings(distillation_config.distillation_loss.loss_mode)
+    return loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION
+
+
+def need_streaming_reward_score(config: DistillationConfig | DictConfig | None) -> bool:
+    if config is None or not need_omniopd_rollout_verification(config):
+        return True
+    distillation_config = config if hasattr(config, "distillation_loss") else config.distillation
+    return bool(distillation_config.distillation_loss.use_task_rewards)
+
+
+def need_distillation_teacher_pool(config: Any) -> bool:
+    distillation_config = config.get("distillation") if hasattr(config, "get") else config
+    if distillation_config is None or not distillation_config.enabled:
+        return False
+    loss_settings = get_distillation_loss_settings(distillation_config.distillation_loss.loss_mode)
+    if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+        return distillation_config.omniopd.teacher_rollout.continuation_provider_path is None
+    return True
+
+
+def need_omniopd_colocated_reference_policy(config: Any) -> bool:
+    distillation_config = config.get("distillation") if hasattr(config, "get") else config
+    if distillation_config is None or not distillation_config.enabled:
+        return False
+    loss_settings = get_distillation_loss_settings(distillation_config.distillation_loss.loss_mode)
+    return loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION
+
+
+def need_sampled_reference_logprobs(config: Any) -> bool:
+    if config.algorithm.get("use_kl_in_reward", False) or config.actor_rollout_ref.actor.use_kl_loss:
+        distillation_config = config.get("distillation")
+        if distillation_config is not None and distillation_config.enabled:
+            loss_settings = get_distillation_loss_settings(distillation_config.distillation_loss.loss_mode)
+            if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+                return bool(distillation_config.distillation_loss.use_task_rewards)
+        return True
+    return False
+
+
 def compute_distillation_loss_range(
     distillation_losses: torch.Tensor, response_mask: torch.Tensor
 ) -> dict[str, Metric]:
@@ -114,6 +207,11 @@ def compute_distillation_loss_range(
         distillation_losses_response = distillation_losses[response_mask.bool().to_padded_tensor(False)]
     else:
         distillation_losses_response = distillation_losses[response_mask.bool()]
+    if distillation_losses_response.numel() == 0:
+        return {
+            "distillation/loss_min": Metric(AggregationType.MIN, float("inf")),
+            "distillation/loss_max": Metric(AggregationType.MAX, float("-inf")),
+        }
     return {
         "distillation/loss_min": Metric(AggregationType.MIN, distillation_losses_response.min()),
         "distillation/loss_max": Metric(AggregationType.MAX, distillation_losses_response.max()),
@@ -171,19 +269,19 @@ def distillation_ppo_loss(
     student_logits: torch.Tensor = None,
     data_format: str = "thd",
 ):
-    """Loss function used both for logit processor and final policy loss.
-    - student_logits is not None, compute the topk loss in logit processor.
+    """Loss function used both for distillation logits processors and final policy loss.
+    - student_logits is not None, compute the configured logits-processor loss.
     - student_logits is None, compute final policy loss.
 
     [split sequence across sp/cp groups]
                    |
     [model forward and output logits: (bsz, seqlen/cp_size, vocab_size/tp_size)]
                    |
-    [logits processor compute topk loss: (bsz, seqlen/cp_size)]
+    [logits processor compute distillation loss: (bsz, seqlen/cp_size)]
                    |
-    [all gather topk loss across sp/cp groups: (bsz, seqlen)]
+    [all gather distillation loss across sp/cp groups: (bsz, seqlen)]
                    |
-    [combine topk loss with policy loss]
+    [combine distillation loss with policy loss]
 
     Args:
         config: Actor configuration.
@@ -196,17 +294,28 @@ def distillation_ppo_loss(
         data_format: "thd" or "bshd", models not support THD format, e.g GPT-OSS, Qwen3.5
 
     Returns:
-    - student_logits is not None, return the topk loss tensor (bsz, seqlen/cp_size).
+    - student_logits is not None, return the distillation loss tensor (bsz, seqlen/cp_size).
     - student_logits is None, return the final policy loss scalar and metrics.
     """
 
+    loss_settings = get_distillation_loss_settings(distillation_config.distillation_loss.loss_mode)
+
     # Called as logits processor
     if student_logits is not None:
+        if loss_settings.logits_mode == DistillationLogitsMode.REFERENCE_KL:
+            raise ValueError("omniopd_chunk requires colocated reference KL loss wrapper")
         return compute_topk_loss(config, distillation_config, data, student_logits, data_format)
 
     # Called as final policy loss
     distillation_loss_config = distillation_config.distillation_loss
     distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, data)
+    if (
+        loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION
+        and not distillation_loss_config.use_task_rewards
+    ):
+        distill_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
+        return distill_loss, distill_metrics
+
     policy_loss, policy_metrics = ppo_loss(config, model_output, data, dp_group)
     if not distillation_loss_config.use_task_rewards:
         policy_loss = 0.0
@@ -237,6 +346,7 @@ def distillation_loss(
     """
     assert distillation_config is not None
     loss_config: DistillationLossConfig = distillation_config.distillation_loss
+    loss_settings = get_distillation_loss_settings(loss_config.loss_mode)
     distillation_loss_fn = get_distillation_loss_fn(loss_config.loss_mode)
     distillation_losses, distillation_metrics = distillation_loss_fn(
         config=config,
@@ -250,12 +360,19 @@ def distillation_loss(
     distillation_metrics.update(
         compute_distillation_loss_range(distillation_losses=distillation_losses, response_mask=response_mask)
     )
-    if loss_config.loss_max_clamp is not None:
+    if (
+        loss_config.loss_max_clamp is not None
+        and loss_settings.teacher_signal != DistillationTeacherSignal.ROLLOUT_VERIFICATION
+    ):
         # clamping min is for k1 loss which can be negative
-        distillation_losses = distillation_losses.clamp(min=-loss_config.loss_max_clamp, max=loss_config.loss_max_clamp)
+        distillation_losses = distillation_losses.clamp(
+            min=-loss_config.loss_max_clamp,
+            max=loss_config.loss_max_clamp,
+        )
 
     if loss_config.use_policy_gradient:
-        # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.
+        # Use negative distillation loss as reward, as done by
+        # https://thinkingmachines.ai/blog/on-policy-distillation/.
         policy_loss_fn = get_policy_loss_fn(loss_config.policy_loss_mode)
         for k, v in config.global_batch_info.items():
             loss_config.global_batch_info[k] = v
@@ -281,17 +398,26 @@ def distillation_loss(
         # Directly backpropagate distillation loss as a supervised loss, as in https://arxiv.org/abs/2306.13649.
         if response_mask.is_nested:
             response_mask = response_mask.to_padded_tensor(False)
+        batch_info = config.global_batch_info
+        if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+            batch_info = {"dp_size": data["dp_size"], "global_batch_size": data["global_batch_size"]}
         distillation_loss = agg_loss(
             loss_mat=distillation_losses,
             loss_mask=response_mask,
             loss_agg_mode=loss_agg_mode,
-            **config.global_batch_info,
+            **batch_info,
         )
 
     return distillation_loss, distillation_metrics
 
 
-@register_distillation_loss(DistillationLossSettings(names=["forward_kl_topk"], use_topk=True))  # type: ignore[arg-type]
+@register_distillation_loss(
+    DistillationLossSettings(
+        names=["forward_kl_topk"],
+        teacher_signal=DistillationTeacherSignal.TOPK_LOGPROBS,
+        logits_mode=DistillationLogitsMode.TOPK_LOGPROBS,
+    )
+)
 def compute_forward_kl_topk(
     config: ActorConfig,
     distillation_config: DistillationConfig,
@@ -357,8 +483,12 @@ def compute_forward_kl_topk(
 
 
 @register_distillation_loss(
-    DistillationLossSettings(names=["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"], use_estimator=True)
-)  # type: ignore[arg-type]
+    DistillationLossSettings(
+        names=["kl", "k1", "abs", "mse", "k2", "low_var_kl", "k3"],
+        teacher_signal=DistillationTeacherSignal.SAMPLE_LOGPROB,
+        logits_mode=DistillationLogitsMode.NONE,
+    )
+)
 def compute_distillation_loss_reverse_kl_estimator(
     config: ActorConfig,
     distillation_config: DistillationConfig,
@@ -392,3 +522,120 @@ def compute_distillation_loss_reverse_kl_estimator(
         "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
     }
     return distillation_losses, metrics
+
+
+def align_omniopd_response_tensor(tensor: torch.Tensor, response_width: int, noop_value: int) -> torch.Tensor:
+    """Align a TQ-stored response-shaped tensor to the microbatch response width.
+
+    OmniOPD tensors are stored per sample at the build-time batch response width,
+    while model outputs are padded to the widest response inside each microbatch.
+    Positions beyond a sample's generated response are noop-valued by
+    construction, so truncation is only legal when the dropped region is all
+    noop; anything else is a layout bug and fails closed.
+    """
+    padded = tensor.to_padded_tensor(noop_value) if tensor.is_nested else tensor
+    if padded.ndim != 2:
+        raise ValueError(f"omniopd response tensors must have shape [batch, response], got {padded.shape=}")
+    if padded.shape[1] > response_width:
+        dropped = padded[:, response_width:]
+        if (dropped != noop_value).any():
+            raise ValueError("omniopd response tensor carries data beyond the model response width")
+        return padded[:, :response_width]
+    if padded.shape[1] < response_width:
+        filler = padded.new_full((padded.shape[0], response_width - padded.shape[1]), noop_value)
+        return torch.cat([padded, filler], dim=1)
+    return padded
+
+
+@register_distillation_loss(
+    DistillationLossSettings(
+        names=["omniopd_chunk"],
+        teacher_signal=DistillationTeacherSignal.ROLLOUT_VERIFICATION,
+        logits_mode=DistillationLogitsMode.REFERENCE_KL,
+        required_loss_agg_mode="seq-mean-token-sum",
+    )
+)
+def compute_omniopd_chunk_loss(
+    config: ActorConfig,
+    distillation_config: DistillationConfig,
+    model_output: dict,
+    data: TensorDict,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    loss_config = distillation_config.distillation_loss
+    if loss_config.use_policy_gradient:
+        raise ValueError("omniopd_chunk requires distillation.distillation_loss.use_policy_gradient=False")
+    if loss_config.reference_kl_coef < 0.0:
+        raise ValueError("distillation.distillation_loss.reference_kl_coef must be non-negative")
+    for key in (
+        "log_probs",
+        OMNIOPD_REFERENCE_KL_KEY,
+    ):
+        if key not in model_output:
+            raise KeyError(key)
+    for key in ("omniopd_chunk_ids", "omniopd_chunk_targets", "omniopd_audited_mask"):
+        if key not in data:
+            raise KeyError(key)
+
+    log_probs = no_padding_2_padding(model_output["log_probs"], data)
+    reference_kl = no_padding_2_padding(model_output[OMNIOPD_REFERENCE_KL_KEY], data)
+    response_width = log_probs.shape[1]
+    response_mask = align_omniopd_response_tensor(data["response_mask"], response_width, 0).bool()
+    chunk_ids = align_omniopd_response_tensor(data["omniopd_chunk_ids"], response_width, -1)
+    audited_mask = align_omniopd_response_tensor(data["omniopd_audited_mask"], response_width, 0)
+    chunk_targets = data["omniopd_chunk_targets"]
+    if chunk_targets.is_nested:
+        chunk_targets = chunk_targets.to_padded_tensor(0.0)
+    log_probs = log_probs.to(dtype=torch.float32)
+    chunk_ids = chunk_ids.to(device=log_probs.device, dtype=torch.long)
+    chunk_targets = chunk_targets.to(device=log_probs.device, dtype=torch.float32)
+    audited_mask = audited_mask.to(device=log_probs.device, dtype=torch.bool)
+    response_mask = response_mask.to(device=log_probs.device)
+    reference_kl = reference_kl.to(device=log_probs.device, dtype=torch.float32)
+
+    if log_probs.shape != reference_kl.shape or log_probs.shape != response_mask.shape:
+        raise ValueError(
+            f"omniopd_chunk expected matching response shapes, got {log_probs.shape=}, "
+            f"{reference_kl.shape=}, and {response_mask.shape=}"
+        )
+    if chunk_ids.shape != log_probs.shape or audited_mask.shape != log_probs.shape:
+        raise ValueError(f"omniopd tensors must match response shape, got {chunk_ids.shape=} and {audited_mask.shape=}")
+    if chunk_targets.ndim != 2 or chunk_targets.shape[0] != log_probs.shape[0]:
+        raise ValueError(f"omniopd_chunk_targets must have shape [batch, max_chunks], got {chunk_targets.shape=}")
+    valid_audited_mask = response_mask & audited_mask
+    invalid_audited = valid_audited_mask & ((chunk_ids < 0) | (chunk_ids >= chunk_targets.shape[1]))
+    if invalid_audited.any():
+        raise ValueError("audited omniopd tokens require valid chunk ids")
+
+    gathered_targets = chunk_targets.gather(dim=1, index=chunk_ids.clamp(min=0, max=chunk_targets.shape[1] - 1))
+    anchor_mask = response_mask & ~audited_mask
+    audited_losses = -log_probs * gathered_targets * valid_audited_mask.to(log_probs.dtype)
+    anchor_losses = loss_config.reference_kl_coef * reference_kl * anchor_mask.to(log_probs.dtype)
+    losses = audited_losses + anchor_losses
+
+    response_token_count = response_mask.sum().clamp_min(1)
+    audited_token_count = valid_audited_mask.sum()
+    anchor_token_count = anchor_mask.sum()
+    # Metrics cross the Ray boundary back to a CPU-only driver, so every entry
+    # must be a float or a Metric (which converts tensors to floats on append);
+    # live CUDA tensors fail deserialization on the driver.
+    metrics = {
+        "omniopd/audited_token_count": Metric(AggregationType.SUM, audited_token_count),
+        "omniopd/anchor_token_count": Metric(AggregationType.SUM, anchor_token_count),
+        "omniopd/audited_token_ratio": (audited_token_count.float() / response_token_count).detach().item(),
+    }
+    if valid_audited_mask.any():
+        metrics["omniopd/audited_target_mean"] = gathered_targets[valid_audited_mask].mean().detach().item()
+        metrics["omniopd/audited_loss_mean"] = audited_losses[valid_audited_mask].mean().detach().item()
+    else:
+        metrics["omniopd/audited_target_mean"] = 0.0
+        metrics["omniopd/audited_loss_mean"] = 0.0
+    if anchor_mask.any():
+        metrics["omniopd/reference_kl_mean"] = reference_kl[anchor_mask].mean().detach().item()
+        metrics["omniopd/reference_kl_max"] = Metric(AggregationType.MAX, reference_kl[anchor_mask].max())
+        metrics["omniopd/reference_kl_anchor_loss_mean"] = anchor_losses[anchor_mask].mean().detach().item()
+    else:
+        metrics["omniopd/reference_kl_mean"] = 0.0
+        metrics["omniopd/reference_kl_max"] = Metric(AggregationType.MAX, 0.0)
+        metrics["omniopd/reference_kl_anchor_loss_mean"] = 0.0
+
+    return losses, metrics

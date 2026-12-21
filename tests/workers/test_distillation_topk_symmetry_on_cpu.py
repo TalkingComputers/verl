@@ -47,41 +47,48 @@ from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
-_VOCAB_SIZE = 8
-_DISTILLATION_KEYS = ("distillation_losses", "student_mass", "overlap_count", "overlap_token_advantage")
+VOCAB_SIZE = 8
+DISTILLATION_KEYS = ("distillation_losses", "student_mass", "overlap_count", "overlap_token_advantage")
 
 
-def _make_engine_stub():
+def make_engine_stub():
     """Bypass FSDPEngineWithLMHead.__init__; set only attributes that
     prepare_model_outputs touches in this test path (no SP, no fused kernels,
     no entropy)."""
     eng = object.__new__(FSDPEngineWithLMHead)
     eng.use_ulysses_sp = False
 
-    class _EngineCfg:
+    class EngineCfg:
         entropy_checkpointing = False
 
-    eng.engine_config = _EngineCfg()
+    eng.engine_config = EngineCfg()
     return eng
 
 
-def _make_logits_processor(keys):
+def make_logits_processor(keys):
     """Fake top-k distillation processor: returns one (1, total_nnz) tensor per key.
 
     The real processor (verl/trainer/distillation/losses.py) returns
     student_logits.shape[:2]; we mimic that contract.
     """
 
-    def _proc(student_logits, data):
+    def processor(student_logits, data):
         n = student_logits.shape[1]
         return {k: torch.full((1, n), float(i + 1)) for i, k in enumerate(keys)}
 
-    return _proc
+    return processor
 
 
 @pytest.mark.parametrize("use_remove_padding", [True, False])
-def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding):
-    """distillation_use_topk=True must populate distillation outputs into
+@pytest.mark.parametrize(
+    "distillation_metadata",
+    [
+        pytest.param({"distillation_use_topk": True}, id="legacy-topk-flag"),
+        pytest.param({"distillation_logits_mode": "topk_logprobs"}, id="logits-mode"),
+    ],
+)
+def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, distillation_metadata):
+    """Top-k distillation metadata must populate distillation outputs into
     model_output regardless of use_remove_padding. See verl#6293."""
     bsz = 2
     seq_lengths_list = [3, 2]
@@ -90,19 +97,19 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding):
 
     cu_seqlens = torch.cat([torch.tensor([0]), seq_lengths.cumsum(0)]).to(torch.int64)
 
-    flat_input_ids = torch.randint(0, _VOCAB_SIZE, (total_nnz,))
+    flat_input_ids = torch.randint(0, VOCAB_SIZE, (total_nnz,))
     input_ids_nested = torch.nested.nested_tensor_from_jagged(flat_input_ids, offsets=cu_seqlens)
 
-    input_ids_rmpad_rolled = torch.randint(0, _VOCAB_SIZE, (total_nnz,))
+    input_ids_rmpad_rolled = torch.randint(0, VOCAB_SIZE, (total_nnz,))
 
-    class _Output:
+    class Output:
         pass
 
-    output = _Output()
+    output = Output()
 
     if use_remove_padding:
         # True branch: output.logits shape (1, total_nnz, V), squeeze(0) -> (total_nnz, V).
-        output.logits = torch.randn(1, total_nnz, _VOCAB_SIZE)
+        output.logits = torch.randn(1, total_nnz, VOCAB_SIZE)
         output_args = {
             "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
             "temperature_rmpad": torch.ones(total_nnz),
@@ -110,7 +117,7 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding):
     else:
         # False branch: output.logits shape (bsz, max_seqlen, V).
         max_seqlen = max(seq_lengths_list)
-        output.logits = torch.randn(bsz, max_seqlen, _VOCAB_SIZE)
+        output.logits = torch.randn(bsz, max_seqlen, VOCAB_SIZE)
         output_args = {
             "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
             "temperature": torch.ones(bsz),
@@ -124,11 +131,11 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding):
         use_fused_kernels=False,
         calculate_entropy=False,
         calculate_sum_pi_squared=False,
-        distillation_use_topk=True,
         max_response_length=max(seq_lengths_list),
+        **distillation_metadata,
     )
 
-    eng = _make_engine_stub()
+    eng = make_engine_stub()
 
     # Patch logprobs_from_logits because flash-attn's Triton CrossEntropyLoss
     # cannot operate on CPU tensors. The shape is what downstream code asserts
@@ -143,14 +150,14 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding):
             output=output,
             output_args=output_args,
             micro_batch=micro_batch,
-            logits_processor_func=_make_logits_processor(_DISTILLATION_KEYS),
+            logits_processor_func=make_logits_processor(DISTILLATION_KEYS),
         )
 
     assert "log_probs" in model_output, (
         f"log_probs missing (use_remove_padding={use_remove_padding}); keys: {list(model_output.keys())}"
     )
 
-    for k in _DISTILLATION_KEYS:
+    for k in DISTILLATION_KEYS:
         assert k in model_output, (
             f"Distillation key '{k}' missing from model_output "
             f"(use_remove_padding={use_remove_padding}); "
@@ -162,7 +169,21 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding):
         )
 
 
-def _nested_from_rows(rows):
+def test_prepare_model_outputs_rejects_unknown_distillation_logits_mode():
+    micro_batch = TensorDict({}, batch_size=[])
+    tu.assign_non_tensor(micro_batch, distillation_logits_mode="bogus")
+
+    with pytest.raises(ValueError, match="Unsupported distillation_logits_mode='bogus'"):
+        FSDPEngineWithLMHead.prepare_model_outputs(
+            make_engine_stub(),
+            output=object(),
+            output_args={},
+            micro_batch=micro_batch,
+            logits_processor_func=make_logits_processor(DISTILLATION_KEYS),
+        )
+
+
+def nested_from_rows(rows):
     values = torch.tensor(rows)
     offsets = torch.tensor([0, len(rows)], dtype=torch.int64)
     return torch.nested.nested_tensor_from_jagged(values, offsets=offsets)
@@ -177,8 +198,8 @@ def test_forward_kl_topk_emits_overlap_metrics():
         ],
         dtype=torch.float32,
     ).unsqueeze(0)
-    teacher_ids = _nested_from_rows([[1, 2], [4, 5], [3, 4]]).to(torch.int64)
-    teacher_logprobs = _nested_from_rows(
+    teacher_ids = nested_from_rows([[1, 2], [4, 5], [3, 4]]).to(torch.int64)
+    teacher_logprobs = nested_from_rows(
         [
             [torch.log(torch.tensor(0.7)), torch.log(torch.tensor(0.2))],
             [torch.log(torch.tensor(0.6)), torch.log(torch.tensor(0.3))],

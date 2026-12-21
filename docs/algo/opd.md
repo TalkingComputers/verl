@@ -153,6 +153,8 @@ MOPD consolidates multiple specialized policies into a single student model whil
 
 [8] Li, Yaxuan, et al. "Rethinking On-Policy Distillation of Large Language Models: Phenomenology, Mechanism, and Recipe." arXiv preprint arXiv:2604.13016, 2026.
 
+[9] [OmniOPD: Logit-Free On-Policy Distillation via Speculative Verification](https://arxiv.org/abs/2606.01476), 2026.
+
 ## Configuration Parameters
 
 OPD parameters live under three namespaces:
@@ -767,3 +769,119 @@ The returned scalar loss is what `engine.train_batch` backpropagates.
 - `tests/workers/test_distillation_topk_symmetry_on_cpu.py` — top-k loss symmetry and overlap metric checks
 - `tests/utils/test_special_megatron_kl_loss_tp.py` — Megatron KL loss and overlap metrics under tensor parallelism
 - `tests/special_e2e/run_fully_async_policy_opd.sh` — end-to-end OPD with the fully-async rollouter
+
+## OmniOPD: Black-Box Teacher Distillation via Rollout Verification
+
+OmniOPD [9] uses short teacher continuations to score chunks of a student's own rollout. The teacher needs to continue a partial assistant reply but does not need to expose logits. Select `omniopd_chunk` in the existing distillation trainer to enable this experimental mode.
+
+### Algorithm
+
+Given a student rollout $y \sim \pi_\theta(\cdot \mid x)$:
+
+1. Compute per-token predictive entropy over the student output distribution.
+2. Select up to $M$ non-overlapping chunks of $C$ tokens, anchored at entropy peaks within contiguous generated spans (`distillation.omniopd.chunking`).
+3. For each chunk, rebuild the chat prefix up to the chunk start and request $N$ teacher continuations of up to $C$ tokens each.
+4. A user-supplied verifier scores each continuation against the student chunk with $\phi_i \in [0, 1]$; the semantic evidence is $k_{\mathrm{sem}} = \sum_i \phi_i$.
+5. The chunk target is the Bayesian posterior
+   $\hat{p} = (k_{\mathrm{sem}} + \alpha\, p_{\mathrm{prior}}) / (N + \alpha)$,
+   where $p_{\mathrm{prior}}$ is the geometric mean of the student's token probabilities over the chunk.
+6. The loss combines an audited-token supervised term with a distributional anchor on unaudited response tokens:
+
+$$
+\mathcal{L}
+=
+-\sum_{\mathrm{chunks}} \hat{p} \sum_{t \in \mathrm{chunk}} \log \pi_\theta(y_t \mid s_t)
++
+\beta \sum_{t \notin \mathrm{audited}} \mathrm{KL}\!\left(\pi_{\mathrm{ref}}(\cdot \mid s_t) \,\Vert\, \pi_\theta(\cdot \mid s_t)\right),
+$$
+
+where $\pi_{\mathrm{ref}}$ is the **frozen initial student checkpoint** and the KL is exact full-vocabulary forward KL computed inside actor microbatches (never materialized in batch payloads). The anchor is not optional: the paper's ablation collapses without it.
+
+### Requirements
+
+Use the synchronous v1 trainer with FSDP, unfused logits, `distillation_loss.use_policy_gradient=false` and `actor.loss_agg_mode=seq-mean-token-sum`. The colocated `ActorRolloutRefWorker` checks that the reference matches the initial actor using a parameter fingerprint and a forward KL probe. On resume, it checks the fingerprint against the saved metadata. The Megatron path is experimental and disabled by default.
+
+### Configuration
+
+All knobs live under `distillation.omniopd.*`; defaults are the paper defaults ($M{=}10$, $C{=}50$, $N{=}10$, $\alpha{=}1.0$) and $\beta$ is `distillation.distillation_loss.reference_kl_coef` (default `0.1`).
+
+- `agent_context.*` — which rollouts OmniOPD accepts and how prefixes are rebuilt. `mode` is `single_turn` (prefix = `raw_prompt` + decoded partial assistant text) or `message_spans` (prefix replayed from transcript spans captured by the tool agent loop). `allowed_agent_names` is the operator allowlist of agent-loop registry names; unknown producers fail closed. `audit_token_roles` controls which token roles are auditable (`assistant_text` by default; tool responses are never audited unless configured). `max_prefix_messages` bounds the replayed prefix while always preserving leading system messages. `tool_schema_policy` (`none`/`active`/`all`) controls which tool schemas the teacher sees. `include_tool_results` and `include_multimodal_context` control transcript replay contents.
+- `chunking.max_chunks`, `chunking.token_count` — $M$ and $C$.
+- `teacher_rollout.*` — $N$ (`rollouts_per_chunk`), sampling controls (`temperature`, `top_p`, `ignore_eos`, `require_exact_length`), admission control (`concurrency`, `concurrency_by_key`), retry policy (`request_timeout`, `max_attempts`, `retry_delay`), a bounded rendered-prefix cache (`prefix_cache_max_entries`), and the provider hooks below.
+- `verifier.*` — `path`/`name` load the verifier callable; `kwargs` are passed through (`semantic_metric` defaults to normalized edit distance, the paper metric); `timeout`/`max_attempts`/`retry_delay` wrap each call. Only timeout/connection failures retry; validation failures are fatal.
+- `scoring.smoothing_alpha` — $\alpha$.
+- `reference_kl.*` — `token_chunk_size` bounds full-vocab KL memory inside microbatches (default `2048`); `identity_probe_max_kl` / `identity_probe_max_logprob_diff` are the startup identity tolerances; `enable_megatron` opts into the vocab-parallel path.
+
+With the defaults, one student response can request 100 teacher continuations and up to 5,000 generated teacher tokens, excluding prompt tokens and retries. Set the chunk budget and concurrency to fit your teacher.
+
+### Teacher providers
+
+Teacher continuations are produced by an `OmniOPDTeacherContinuationProvider` exposing `async generate_batch(request)`.
+
+- **Built-in**: the default provider reuses the existing `distillation.teacher_models.*` pool and routing (`teacher_key`), with per-request sampling params and exact-length validation.
+- **External (black-box)**: set `teacher_rollout.continuation_provider_path`/`continuation_provider_name` to load a custom provider (e.g. a closed-API client) and set `distillation.n_gpus_per_node=0`, `distillation.nnodes=0` — no verl teacher pool is allocated. External providers must implement their own timeout/retry/admission behavior via `continuation_provider_kwargs` and report whether generated-token counts are measured.
+
+### Verifiers
+
+A verifier is an async callable `(scoring_input, verifier_kwargs) -> {"phi_values": list[float], "reason": str}` loaded from `verifier.path`. `OmniOPDScoringInput` carries the prompt, response, chunk, teacher texts, and — for multi-turn rows — generic transcript context (`prefix_messages`, `tool_schemas`, `chunk_role`, `assistant_turn_index`, message snapshots, and tool results) so downstream verifiers can implement protocol-aware scoring without any product code entering verl. A generic reference verifier ships in `examples/on_policy_distillation_trainer/omniopd_verifier.py`.
+
+### Usage
+
+For a single training step, prepare the GSM8K parquet files and run the [FSDP example](../../examples/on_policy_distillation_trainer/run_qwen3_8b_omniopd_fsdp.sh) from the repository root. It defaults to Qwen3-8B and Qwen3-32B with SGLang, eight actor GPUs and two teacher GPUs. Pass `--cfg job` to inspect the configuration without starting training.
+
+```bash
+bash examples/on_policy_distillation_trainer/run_qwen3_8b_omniopd_fsdp.sh --cfg job
+```
+
+The [reproduction recipe](../../examples/on_policy_distillation_trainer/run_omniopd_reproduction.sh) sets these overrides on `verl.trainer.main_ppo`:
+
+```bash
+trainer.use_v1=True \
+trainer.v1.trainer_mode=sync \
+trainer.v1.sampler.max_off_policy_threshold=1 \
+critic.enable=False \
+data.return_raw_chat=True \
+actor_rollout_ref.actor.ppo_epochs=1 \
+actor_rollout_ref.actor.ppo_mini_batch_size=${TRAIN_BATCH_SIZE} \
+actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-sum \
+actor_rollout_ref.rollout.n=1 \
+distillation.enabled=True \
+distillation.distillation_loss.loss_mode=omniopd_chunk \
+distillation.distillation_loss.use_task_rewards=False \
+distillation.distillation_loss.use_policy_gradient=False \
+distillation.distillation_loss.reference_kl_coef=0.1 \
+distillation.omniopd.verifier.path=examples/on_policy_distillation_trainer/omniopd_verifier.py \
+distillation.omniopd.verifier.name=verify_omniopd_chunk
+```
+
+Multi-turn tool-agent profile (see `run_omniopd_multiturn_fsdp.sh`): additionally set
+
+```bash
+actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
+actor_rollout_ref.rollout.multi_turn.enable=True \
+distillation.omniopd.agent_context.mode=message_spans \
+distillation.omniopd.agent_context.allowed_agent_names='["tool_agent"]' \
+distillation.omniopd.agent_context.require_prefix_spans=True \
+distillation.omniopd.agent_context.tool_schema_policy=active
+```
+
+In `message_spans` mode the tool agent loop stores assistant spans, pre-turn snapshots, tool results, tool schemas and token roles in `AgentLoopOutput.extra_fields`. The trainer rejects multi-turn rows without captured spans. Only generated assistant text is audited by default.
+
+Check how the teacher renders partial replies before training. Some chat templates insert extra reasoning markers even if the decoded suffix matches. For tool use, choose a provider that preserves structured calls, results and schemas. The [Anthropic example](../../examples/on_policy_distillation_trainer/anthropic_teacher_provider.py) is for text-only prompts on models that support assistant prefill. It trims trailing whitespace and does not preserve structured tool history.
+
+### Metrics
+
+Logged under `omniopd/*`: teacher `requests`/`retries`/`timeouts`/`failures`, `generated_tokens` (with a measured-vs-projected flag) and `tokens_per_second`, teacher latency and prefix-token distributions, verifier request/latency/retry counts, `chunks_per_sample_*`, `audited_token_ratio`, `empty_response_count`, `reference_kl_*` (mean/max/anchor loss/seconds), and reference-identity probe results. `run_omniopd_benchmark.sh` turns these into operator-thresholded qualification gates.
+
+### Files
+
+- `verl/experimental/omniopd/chunking.py` — entropy-anchored chunk selection, Bayesian targets, sample tensors
+- `verl/experimental/omniopd/teacher_prefix.py` — single-turn and message-span prefix reconstruction, bounded prefix cache
+- `verl/experimental/omniopd/teacher_provider.py` / `teacher_rollout.py` — continuation provider protocol, routing, admission control
+- `verl/experimental/omniopd/verification.py` — verifier protocol, retry/timeout wrapper
+- `verl/experimental/omniopd/rollout.py` — per-sample builder tying chunking, teacher, verifier, and scoring together
+- `verl/experimental/omniopd/tq_payload.py` — TransferQueue metadata/tensor propagation (`omniopd_chunk_ids`, `omniopd_chunk_targets`, `omniopd_audited_mask`)
+- `verl/experimental/omniopd/reference_kl.py` — full-vocab and vocab-parallel forward KL, nested reference invocation
+- `verl/experimental/omniopd/trainer_branch.py` / `trainer_validation.py` — v1 trainer branch, config validation, reference identity proofs
+- `verl/experimental/agent_loop/tool_agent_loop.py` — message-span transcript capture
+- `examples/on_policy_distillation_trainer/run_omniopd_reproduction.sh`, `run_omniopd_multiturn_fsdp.sh`, `run_omniopd_qualification_megatron.sh`, `run_omniopd_benchmark.sh`, `omniopd_verifier.py`

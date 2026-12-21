@@ -797,6 +797,7 @@ distillation:
     topk: 32
     use_task_rewards: true
     distillation_loss_coef: 1.0
+    reference_kl_coef: 0.1
     loss_max_clamp: null
     log_prob_min_clamp: null
     use_policy_gradient: false
@@ -823,6 +824,7 @@ distillation:
         data_parallel_size: 1
         expert_parallel_size: 1
         tensor_model_parallel_size: 2
+        pipeline_model_parallel_size: 1
         max_num_batched_tokens: 8192
         max_model_len: null
         max_num_seqs: 1024
@@ -837,6 +839,57 @@ distillation:
         response_length: ${oc.select:actor_rollout_ref.rollout.response_length}
         temperature: ${oc.select:actor_rollout_ref.rollout.temperature}
   teacher_key: data_source
+  omniopd:
+    _target_: verl.workers.config.OmniOPDConfig
+    agent_context:
+      _target_: verl.workers.config.OmniOPDAgentContextConfig
+      mode: single_turn
+      allowed_agent_names:
+      - single_turn_agent
+      include_tool_results: true
+      audit_token_roles:
+      - assistant_text
+      require_prefix_spans: false
+      max_prefix_messages: 64
+      tool_schema_policy: none
+      include_multimodal_context: false
+    chunking:
+      _target_: verl.workers.config.OmniOPDChunkingConfig
+      max_chunks: 10
+      token_count: 50
+    teacher_rollout:
+      _target_: verl.workers.config.OmniOPDTeacherRolloutConfig
+      rollouts_per_chunk: 10
+      temperature: 1.0
+      top_p: 1.0
+      ignore_eos: false
+      require_exact_length: false
+      concurrency: 32
+      concurrency_by_key: {}
+      request_timeout: 300.0
+      max_attempts: 3
+      retry_delay: 2.0
+      prefix_cache_max_entries: 8192
+      continuation_provider_path: null
+      continuation_provider_name: DefaultVerlTeacherContinuationProvider
+      continuation_provider_kwargs: {}
+    verifier:
+      _target_: verl.workers.config.OmniOPDVerifierConfig
+      timeout: 300.0
+      max_attempts: 1
+      retry_delay: 2.0
+      path: null
+      name: verify_omniopd_chunk
+      kwargs: {}
+    scoring:
+      _target_: verl.workers.config.OmniOPDScoringConfig
+      smoothing_alpha: 1.0
+    reference_kl:
+      _target_: verl.workers.config.OmniOPDReferenceKLConfig
+      token_chunk_size: 2048
+      identity_probe_max_kl: 1.0e-06
+      identity_probe_max_logprob_diff: 1.0e-05
+      enable_megatron: false
 trainer:
   balance_batch: true
   total_epochs: 30

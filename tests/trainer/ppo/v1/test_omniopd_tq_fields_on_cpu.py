@@ -42,9 +42,11 @@ from verl.experimental.omniopd.trainer_branch import (
     validate_omniopd_same_policy_samples,
 )
 from verl.experimental.omniopd.trainer_validation import (
+    get_worker_reference_identity_metrics,
     has_initial_actor_reference_policy_config,
     prove_omniopd_initial_reference_policy,
     validate_omniopd_trainer_config,
+    validate_reference_identity_metrics,
 )
 from verl.trainer.distillation.losses import get_distillation_loss_settings
 from verl.trainer.ppo.v1 import trainer_base as trainer_base_module
@@ -690,7 +692,22 @@ def test_reference_identity_probe_enforces_metric_thresholds():
         )
 
 
-def test_task5_branch_reaches_actor_update_after_omniopd_tensors(monkeypatch):
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
+def test_identity_probe_rejects_invalid_output_on_a_later_rank(invalid: float) -> None:
+    first = {"omniopd_reference_identity_max_kl": 0.0, "omniopd_reference_identity_max_logprob_diff": 0.0}
+    for name in first:
+        second = {**first, name: invalid}
+        group = SimpleNamespace(compute_omniopd_reference_identity_metrics=lambda batch, row=second: [first, None, row])
+        with pytest.raises(ValueError, match="finite"):
+            get_worker_reference_identity_metrics(group, FakeProbeBatch())
+        with pytest.raises(ValueError, match="nonfinite"):
+            validate_reference_identity_metrics(
+                {key.replace("omniopd_", "omniopd/"): value for key, value in second.items()}, 0.1, 0.1
+            )
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_branch_requires_one_balanced_actor_batch(monkeypatch: pytest.MonkeyPatch, batch_size: int) -> None:
     batch = SimpleNamespace(tags=[{"global_steps": 0, "min_global_steps": 0, "max_global_steps": 0}])
     trainer = SimpleNamespace(
         global_steps=1,
@@ -700,6 +717,7 @@ def test_task5_branch_reaches_actor_update_after_omniopd_tensors(monkeypatch):
             {
                 "distillation": {"distillation_loss": {"use_task_rewards": False}},
                 "trainer": {"critic_warmup": 0},
+                "actor_rollout_ref": {"actor": {"ppo_mini_batch_size": 1}, "rollout": {"n": 1}},
             }
         ),
     )
@@ -716,21 +734,28 @@ def test_task5_branch_reaches_actor_update_after_omniopd_tensors(monkeypatch):
 
     trainer._compute_old_log_prob = compute_old_log_prob
     trainer._update_actor = update_actor
-    trainer._balance_batch = lambda batch, metrics: batch
+    trainer._balance_batch = lambda batch, metrics: SimpleNamespace(tags=batch.tags * batch_size)
     monkeypatch.setattr(trainer_branch_module, "prove_omniopd_reference_identity", lambda *args, **kwargs: None)
     monkeypatch.setattr(trainer_branch_module, "compute_omniopd_fields", lambda **kwargs: kwargs["batch"])
 
-    trainer_branch_module.run_omniopd_after_sample(
-        trainer=trainer,
-        batch=batch,
-        metrics={},
-        timing_raw={},
-        rollout_builder=object(),
-        async_runner=object(),
-        teacher_key=None,
-        required_metadata_keys=("data_source", "raw_prompt"),
-    )
+    def run_branch() -> None:
+        trainer_branch_module.run_omniopd_after_sample(
+            trainer=trainer,
+            batch=batch,
+            metrics={},
+            timing_raw={},
+            rollout_builder=object(),
+            async_runner=object(),
+            teacher_key=None,
+            required_metadata_keys=("data_source", "raw_prompt"),
+        )
 
+    if batch_size > 1:
+        with pytest.raises(ValueError, match="one actor update"):
+            run_branch()
+        assert not trainer.old_log_prob_called and not trainer.actor_update_called
+        return
+    run_branch()
     assert trainer.old_log_prob_called
     assert trainer.actor_update_called
 
@@ -744,9 +769,16 @@ def make_omniopd_trainer_config(strategy: str = "fsdp", use_fused_kernels: bool 
                 "v1": {"trainer_mode": "sync", "sampler": {"max_off_policy_threshold": 1}},
             },
             "actor_rollout_ref": {
-                "actor": {"loss_agg_mode": "seq-mean-token-sum", "strategy": strategy},
+                "actor": {
+                    "loss_agg_mode": "seq-mean-token-sum",
+                    "strategy": strategy,
+                    "ppo_epochs": 1,
+                    "ppo_mini_batch_size": 8,
+                },
+                "rollout": {"n": 2},
                 "model": {"use_fused_kernels": use_fused_kernels},
             },
+            "data": {"train_batch_size": 8},
             "distillation": {"omniopd": {"reference_kl": {"enable_megatron": False}}},
         }
     )
@@ -761,6 +793,21 @@ def validate_omniopd(config: DictConfig) -> None:
         actor_dp_size=1,
         required_batch_multiple=1,
     )
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("actor_rollout_ref.actor.ppo_epochs", 2),
+        ("actor_rollout_ref.actor.ppo_mini_batch_size", 4),
+        ("trainer.v1.sync.parameter_sync_step", 2),
+    ],
+)
+def test_reject_multiple_updates_per_rollout(path: str, value: int) -> None:
+    config = make_omniopd_trainer_config()
+    OmegaConf.update(config, path, value)
+    with pytest.raises(ValueError, match=path.split(".")[-1]):
+        validate_omniopd(config)
 
 
 @pytest.mark.parametrize("threshold", [None, 0, 2])

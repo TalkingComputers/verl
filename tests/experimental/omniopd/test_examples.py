@@ -17,8 +17,15 @@ import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
+from unittest.mock import Mock
 
 import yaml
+from omegaconf import OmegaConf
+from transformers import PreTrainedTokenizerBase
+
+from verl.experimental.omniopd.trainer_branch import create_omniopd_rollout_builder
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.workers.rollout.llm_server import LLMServerClient
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT_PATHS = (
@@ -123,7 +130,7 @@ def make_benchmark_compose_env() -> dict[str, str]:
             "OMNIOPD_VERIFIER_RETRY_DELAY": "0",
             "REFERENCE_KL_COEF": "0.1",
             "ACTOR_PPO_EPOCHS": "1",
-            "ACTOR_PPO_MINI_BATCH_SIZE": "1",
+            "ACTOR_PPO_MINI_BATCH_SIZE": "2",
             "ACTOR_ROLLOUT_N": "1",
             "ACTOR_ROLLOUT_TEMPERATURE": "1.0",
             "CRITIC_ENABLE": "False",
@@ -190,6 +197,31 @@ def test_omniopd_reproduction_script_composes_builtin_teacher_config() -> None:
 
     assert "loss_mode: omniopd_chunk" in result.stdout
     assert "semantic_metric: normalized_edit_distance" in result.stdout
+
+
+def test_qwen_preflight_builds_default_teacher_router() -> None:
+    result = subprocess.run(
+        ["bash", str(SCRIPT_PATHS[0]), "--cfg", "job"], cwd=REPO_ROOT, check=True, text=True, capture_output=True
+    )
+    config = OmegaConf.create(result.stdout)
+    OmegaConf.resolve(config)
+    resolved = omega_conf_to_dataclass(config.distillation)
+    assert list(resolved.teacher_models) == ["default"]
+    clients = {key: Mock(spec=LLMServerClient) for key in resolved.teacher_models}
+    for resolved_config in (None, resolved):
+        builder = create_omniopd_rollout_builder(
+            config=config,
+            tokenizer=Mock(spec=PreTrainedTokenizerBase),
+            teacher_client=clients,
+            loss_settings=resolved.distillation_loss.loss_settings,
+            has_colocated_reference_policy=True,
+            has_initial_actor_reference_policy=True,
+            resolved_config=resolved_config,
+        )
+        assert builder is not None and builder.teacher_rollout_manager.router is not None
+        route = builder.teacher_rollout_manager.router.select(None)
+        assert route.client is clients["default"]
+        assert route.model_config.inference.response_length == resolved.omniopd.chunking.token_count
 
 
 def test_omniopd_benchmark_script_composes_external_provider_config() -> None:

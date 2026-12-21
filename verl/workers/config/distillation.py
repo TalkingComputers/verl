@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Optional
@@ -308,10 +309,10 @@ class OmniOPDReferenceKLConfig(BaseConfig):
     def validate_for_omniopd_chunk(self) -> None:
         if self.token_chunk_size <= 0:
             raise ValueError("reference_kl.token_chunk_size must be greater than 0")
-        if self.identity_probe_max_kl < 0.0:
-            raise ValueError("reference_kl.identity_probe_max_kl must be non-negative")
-        if self.identity_probe_max_logprob_diff < 0.0:
-            raise ValueError("reference_kl.identity_probe_max_logprob_diff must be non-negative")
+        if not math.isfinite(self.identity_probe_max_kl) or self.identity_probe_max_kl < 0.0:
+            raise ValueError("reference_kl.identity_probe_max_kl must be non-negative and finite")
+        if not math.isfinite(self.identity_probe_max_logprob_diff) or self.identity_probe_max_logprob_diff < 0.0:
+            raise ValueError("reference_kl.identity_probe_max_logprob_diff must be non-negative and finite")
 
 
 @dataclass
@@ -514,8 +515,9 @@ class DistillationConfig(BaseConfig):
             self.omniopd.validate_for_omniopd_chunk()
             if self.distillation_loss.use_policy_gradient:
                 raise ValueError("omniopd_chunk requires distillation.distillation_loss.use_policy_gradient=False")
-            if self.distillation_loss.reference_kl_coef < 0.0:
-                raise ValueError("distillation.distillation_loss.reference_kl_coef must be non-negative")
+            beta = self.distillation_loss.reference_kl_coef
+            if not math.isfinite(beta) or beta < 0.0:
+                raise ValueError("distillation.distillation_loss.reference_kl_coef must be non-negative and finite")
             if self.omniopd.teacher_rollout.continuation_provider_path is not None:
                 if self.n_gpus_per_node != 0 or self.nnodes != 0:
                     raise ValueError(

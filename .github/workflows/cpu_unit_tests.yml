@@ -68,6 +68,25 @@ env:
   DYNAMIC_RUNNER_ENDPOINT: "https://sd10g3clalm04ug7alq90.apigateway-cn-beijing.volceapi.com/runner"
 
 jobs:
+  omniopd_cpu:
+    if: github.repository_owner != 'verl-project'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      HF_HUB_OFFLINE: "1"
+      TORCH_COMPILE_DISABLE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install uv
+      - run: |
+          uv run --python 3.12 --frozen --extra cpu --with anthropic python -m pytest -q --asyncio-mode=auto \
+            tests/experimental/omniopd tests/experimental/agent_loop/test_omniopd*.py \
+            tests/trainer/distillation tests/trainer/ppo/test_omniopd_reference_policy.py \
+            tests/trainer/ppo/v1/test_omniopd_tq_fields_on_cpu.py tests/trainer/ppo/v1/test_agent_loop_tq_on_cpu.py \
+            tests/workers/test_omniopd*.py tests/workers/test_distillation_topk_symmetry_on_cpu.py
+
   setup:
     if: github.repository_owner == 'verl-project'
     runs-on: ubuntu-latest
@@ -111,8 +130,8 @@ jobs:
           $UV_RUN uv pip list
       - name: Download datasets
         run: |
-          $UV_RUN python3 examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/models/hf_data/gsm8k
-          $UV_RUN python3 examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/models/hf_data/hiyouga/geometry3k
+          $UV_RUN python3 examples/data_preprocess/gsm8k.py --local_dataset_path "${HOME}/models/hf_data/gsm8k"
+          $UV_RUN python3 examples/data_preprocess/geo3k.py --local_dataset_path "${HOME}/models/hf_data/hiyouga/geometry3k"
       - name: Running CPU unit tests
         run: |
           echo '[pytest]' > pytest.ini
@@ -133,7 +152,7 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     needs: [setup, cpu_unit_tests]
-    if: always()
+    if: always() && needs.setup.outputs.mlp-task-id != ''
     steps:
       - id: destroy-runner
         uses: volcengine/vemlp-github-runner@v1

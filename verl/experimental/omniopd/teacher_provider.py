@@ -21,7 +21,7 @@ import math
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, AbstractSet, Any, AsyncIterator, NotRequired, Optional, Protocol, TypedDict
 from uuid import uuid4
 
@@ -108,6 +108,7 @@ class OmniOPDTeacherContinuationRequest:
     retry_delay: float
     multi_modal_data: Optional[dict[str, Any]]
     mm_processor_kwargs: Optional[dict[str, Any]]
+    started_at: float = field(default_factory=time.perf_counter, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -220,6 +221,10 @@ async def call_teacher_generate_with_retry(
             raise
         else:
             metrics["latency_seconds"].append(time.perf_counter() - start_time)
+            if output.stop_reason in {"abort", "aborted", "cancelled", "error"}:
+                raise ValueError(f"teacher rollout did not complete: {output.stop_reason}")
+            if not output.token_ids and output.stop_reason not in {"completed", "stop", "eos", "end_turn"}:
+                raise ValueError("empty teacher rollout without a natural stop")
             return list(output.token_ids), metrics
 
     raise RuntimeError("omniopd teacher attempts exhausted without result")
@@ -452,7 +457,8 @@ def decode_teacher_rollout_texts(
         chunk_texts: list[str] = []
         for generated_ids in generated_ids_by_rollout:
             if not generated_ids:
-                raise ValueError("teacher rollout ids must not be empty")
+                chunk_texts.append("")
+                continue
             if hasattr(teacher_runtime.processing_class, "decode"):
                 decoded_text = teacher_runtime.processing_class.decode(list(generated_ids), skip_special_tokens=True)
             else:
@@ -464,8 +470,6 @@ def decode_teacher_rollout_texts(
 
 
 def validate_generated_ids(generated_ids: Sequence[int], request: OmniOPDTeacherContinuationRequest) -> None:
-    if not generated_ids:
-        raise ValueError("teacher rollout ids must not be empty")
     if len(generated_ids) > request.max_tokens:
         raise ValueError("teacher rollout length exceeds chunk_token_count")
     if (request.ignore_eos or request.require_exact_length) and len(generated_ids) != request.max_tokens:

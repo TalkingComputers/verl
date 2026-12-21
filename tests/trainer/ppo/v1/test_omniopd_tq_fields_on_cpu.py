@@ -25,6 +25,7 @@ from transfer_queue import KVBatchMeta
 from verl.experimental.omniopd import tq_payload as tq_payload_module
 from verl.experimental.omniopd import trainer_branch as trainer_branch_module
 from verl.experimental.omniopd import trainer_integration
+from verl.experimental.omniopd.teacher_metrics import empty_teacher_metrics
 from verl.experimental.omniopd.tq_payload import (
     OMNIOPD_TENSOR_KEYS,
     OmniOPDAsyncRunner,
@@ -35,6 +36,7 @@ from verl.experimental.omniopd.tq_payload import (
     build_omniopd_tensors_for_batch,
     extend_batch_fields_with_omniopd_tensors,
     get_nested_lengths,
+    make_empty_response_diagnostics,
     trim_response_row,
 )
 from verl.experimental.omniopd.trainer_branch import (
@@ -88,7 +90,7 @@ class FakeBuilder:
                 "max_tokens_enforced": True,
                 "latency_seconds": [0.5],
                 "prefix_token_lengths": [3],
-                "usage": {},
+                "provider_usage": {},
             },
             "omniopd_verifier_metrics": {
                 "request_count": 1,
@@ -99,6 +101,39 @@ class FakeBuilder:
             },
         }
         return {"tensors": tensors, "diagnostics": diagnostics}
+
+
+def test_teacher_throughput_counts_overlapping_intervals_and_ignores_noops() -> None:
+    rows = [make_empty_response_diagnostics()]
+    for window in [(1.0, 3.0), (2.0, 4.0)]:
+        teacher = empty_teacher_metrics()
+        teacher.update(
+            request_count=1,
+            generated_token_count=30,
+            projected_generated_token_count=50,
+            generated_token_count_is_measured=True,
+            max_tokens_enforced=True,
+            rollout_window=window,
+            latency_seconds=[2.0],
+        )
+        row = make_empty_response_diagnostics()
+        row.update(empty_response=False, audited_chunk_count=1, omniopd_teacher_metrics=teacher)
+        rows.append(row)
+    metrics: dict[str, object] = {}
+    add_omniopd_runtime_metrics(metrics, rows)
+    assert metrics["omniopd/teacher/generated_tokens_measured"] is True
+    assert metrics["omniopd/teacher/max_tokens_enforced"] is True
+    assert metrics["omniopd/teacher/tokens_per_second"] == 20.0
+    assert metrics["omniopd/empty_response_count"] == 1
+    add_omniopd_runtime_metrics(metrics, rows[:1])
+    assert metrics["omniopd/teacher/generated_tokens_measured"] is False
+    assert "omniopd/teacher/tokens_per_second" not in metrics
+    unknown = empty_teacher_metrics()
+    unknown["projected_generated_token_count"] = 50
+    rows[0]["omniopd_teacher_metrics"] = unknown
+    add_omniopd_runtime_metrics(metrics, rows)
+    assert not metrics["omniopd/teacher/generated_tokens_measured"]
+    assert "omniopd/teacher/tokens_per_second" not in metrics
 
 
 def test_trim_response_row_keeps_tokens_through_last_generated_position():

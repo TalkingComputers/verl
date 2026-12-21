@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
@@ -40,6 +41,7 @@ class OmniOPDTeacherMetrics(TypedDict):
     latency_seconds: list[float]
     prefix_token_lengths: list[int]
     provider_usage: dict[str, OmniOPDProviderUsageValue]
+    rollout_window: NotRequired[tuple[float, float]]
 
 
 class OmniOPDProviderUsage(TypedDict, total=False):
@@ -65,12 +67,20 @@ def empty_teacher_metrics() -> OmniOPDTeacherMetrics:
 
 def merge_teacher_metrics(metrics_items: Sequence[OmniOPDTeacherMetrics]) -> OmniOPDTeacherMetrics:
     merged = empty_teacher_metrics()
-    if not metrics_items:
+    active = [
+        item
+        for item in metrics_items
+        if item["request_count"] or item["projected_generated_token_count"] or item["generated_token_count"]
+    ]
+    if not active:
         return merged
 
+    windows = [item["rollout_window"] for item in active if "rollout_window" in item]
+    if len(windows) == len(active):
+        merged["rollout_window"] = (min(start for start, end in windows), max(end for start, end in windows))
     merged["generated_token_count_is_measured"] = True
     merged["max_tokens_enforced"] = True
-    for metrics in metrics_items:
+    for metrics in active:
         merged["request_count"] += metrics["request_count"]
         merged["retry_count"] += metrics["retry_count"]
         merged["timeout_count"] += metrics["timeout_count"]
@@ -84,7 +94,11 @@ def merge_teacher_metrics(metrics_items: Sequence[OmniOPDTeacherMetrics]) -> Omn
         merged["max_tokens_enforced"] = merged["max_tokens_enforced"] and metrics["max_tokens_enforced"]
         merged["latency_seconds"].extend(metrics["latency_seconds"])
         merged["prefix_token_lengths"].extend(metrics["prefix_token_lengths"])
-        merged["provider_usage"].update(metrics["provider_usage"])
+        for key, value in metrics["provider_usage"].items():
+            previous = merged["provider_usage"].get(key)
+            if key.endswith("_tokens") and type(previous) is int and type(value) is int:
+                value += previous
+            merged["provider_usage"][key] = value
 
     return merged
 
@@ -144,6 +158,7 @@ def validate_teacher_continuation_batch(
         validate_generated_token_counts(generated_token_counts, request)
 
     metrics = empty_teacher_metrics()
+    metrics["rollout_window"] = (request.started_at, time.perf_counter())
     provider_metrics = batch.get("metrics")
     if provider_metrics is not None:
         metrics["request_count"] = provider_metrics["request_count"]

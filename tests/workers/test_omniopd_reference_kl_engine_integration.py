@@ -14,6 +14,7 @@
 
 import os
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,7 +23,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import torch.nn.functional as F
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from transformers import AutoModelForCausalLM, Qwen3Config
@@ -31,19 +31,25 @@ from verl import DataProto
 from verl.experimental.omniopd.reference_kl import (
     OMNIOPD_REFERENCE_KL_KEY,
     OmniOPDReferenceKLLoss,
-    compute_reference_forward_kl_vocab_parallel,
+    OmniOPDReferenceKLProcessor,
+    compute_reference_forward_kl_full_vocab,
 )
+from verl.trainer.distillation import distillation_ppo_loss
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.padding import no_padding_2_padding
+from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import (
+    ActorConfig,
     CheckpointConfig,
     DistillationConfig,
+    DistillationLossConfig,
     FSDPEngineConfig,
     FSDPOptimizerConfig,
     HFModelConfig,
     OmniOPDConfig,
     OmniOPDReferenceKLConfig,
+    OmniOPDTeacherRolloutConfig,
+    OmniOPDVerifierConfig,
     TrainingWorkerConfig,
 )
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
@@ -57,30 +63,45 @@ FORBIDDEN_ENGINE_METHODS = (
 VOCAB_SIZE = 128
 
 
-class ReferenceKlLoss:
-    def __init__(self):
-        self.saw_grad_loss = False
+def make_distillation_config() -> DistillationConfig:
+    return DistillationConfig(
+        enabled=True,
+        distillation_loss=DistillationLossConfig(
+            loss_mode="omniopd_chunk", use_policy_gradient=False, use_task_rewards=False, reference_kl_coef=0.1
+        ),
+        omniopd=OmniOPDConfig(
+            teacher_rollout=OmniOPDTeacherRolloutConfig(continuation_provider_path="tests.fake_provider"),
+            verifier=OmniOPDVerifierConfig(path="tests.fake_verifier"),
+            reference_kl=OmniOPDReferenceKLConfig(token_chunk_size=2),
+        ),
+    )
 
-    def __call__(
-        self,
-        model_output=None,
-        data=None,
-        dp_group=None,
-        student_logits=None,
-        data_format="thd",
-    ):
-        if student_logits is not None:
-            raise AssertionError("OmniOPDReferenceKLLoss should own the logits callback")
 
-        reference_kl = no_padding_2_padding(model_output[OMNIOPD_REFERENCE_KL_KEY], data)
-        response_mask = data["response_mask"].bool()
-        loss = reference_kl[response_mask].mean()
-        assert loss.requires_grad
-        self.saw_grad_loss = True
-        metrics = {
-            "omniopd/reference_kl_mean": reference_kl[response_mask].mean().detach().item(),
-        }
-        return loss, metrics
+def add_chunk_fields(data: TensorDict) -> None:
+    chunk_ids = torch.full_like(data["responses"], -1)
+    chunk_ids[:, :2] = 0
+    data["omniopd_chunk_ids"] = chunk_ids
+    data["omniopd_audited_mask"] = chunk_ids == 0
+    data["omniopd_chunk_targets"] = torch.full((chunk_ids.shape[0], 1), 0.5)
+
+
+def combined_loss(
+    distillation_config: DistillationConfig,
+    model_output: dict[str, torch.Tensor],
+    data: TensorDict,
+    dp_group: dist.ProcessGroup | None = None,
+) -> tuple[torch.Tensor, dict[str, object]]:
+    assert model_output["log_probs"].requires_grad
+    assert model_output[OMNIOPD_REFERENCE_KL_KEY].requires_grad
+    result = distillation_ppo_loss(
+        config=ActorConfig(strategy="fsdp", rollout_n=1, loss_agg_mode="seq-mean-token-sum"),
+        distillation_config=distillation_config,
+        model_output=model_output,
+        data=data,
+        dp_group=dp_group,
+    )
+    assert isinstance(result, tuple)
+    return result
 
 
 def local_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -174,6 +195,7 @@ def make_batch(model_config: HFModelConfig, engine_config: FSDPEngineConfig, wor
         meta_info={"temperature": 1.0},
     )
     data_td = data.to_tensordict()
+    add_chunk_fields(data_td)
     tu.assign_non_tensor(
         data_td,
         global_batch_size=batch_size * world_size,
@@ -230,9 +252,7 @@ def fsdp_reference_kl_integration_worker(
     colocated_worker.actor = actor_worker
     colocated_worker.ref = ref_worker
     colocated_worker.enable_routing_replay = False
-    colocated_worker.distillation_config = DistillationConfig(
-        omniopd=OmniOPDConfig(reference_kl=OmniOPDReferenceKLConfig(token_chunk_size=64))
-    )
+    colocated_worker.distillation_config = make_distillation_config()
     batch = make_batch(model_config, engine_config, world_size)
     identity_metrics = ActorRolloutRefWorker.compute_omniopd_reference_identity_metrics(colocated_worker, batch)
     assert identity_metrics is not None
@@ -240,14 +260,13 @@ def fsdp_reference_kl_integration_worker(
     assert identity_metrics["omniopd_reference_identity_max_logprob_diff"].item() <= 1.0e-5
     actor_before = snapshot_trainable_params(actor_worker.engine.module)
     ref_before = snapshot_trainable_params(ref_worker.engine.module)
-    final_loss = ReferenceKlLoss()
     loss = OmniOPDReferenceKLLoss(
-        actor_loss_fn=final_loss,
+        actor_loss_fn=partial(combined_loss, colocated_worker.distillation_config),
         reference_worker=ref_worker,
         distillation_config=colocated_worker.distillation_config,
     )
     ActorRolloutRefWorker.set_loss_fn(colocated_worker, loss)
-    tu.assign_non_tensor(batch, mini_batch_size=batch.shape[0], epochs=1)
+    tu.assign_non_tensor(batch, mini_batch_size=world_size, global_batch_size=world_size, epochs=1)
     start = time.perf_counter()
     output = ActorRolloutRefWorker.update_actor(colocated_worker, batch)
     actor_seconds = time.perf_counter() - start
@@ -256,20 +275,22 @@ def fsdp_reference_kl_integration_worker(
     assert actor_seconds > 0.0
     assert torch.cuda.max_memory_allocated() >= 0
     assert torch.cuda.max_memory_reserved() >= 0
-    assert final_loss.saw_grad_loss
     assert trainable_param_delta(actor_worker.engine.module, actor_before).item() > 0.0
     assert not any_grad(ref_worker.engine.module)
     assert trainable_param_delta(ref_worker.engine.module, ref_before).item() == pytest.approx(0.0, abs=0.0)
     assert_no_full_vocab_payload(output, vocab_size=model_config.hf_config.vocab_size)
     metrics = tu.get(output, "metrics")
     assert "omniopd/reference_kl_seconds" in metrics
-    assert "omniopd/reference_kl_mean" in metrics
+    assert min(metrics["omniopd/audited_loss_mean"]) > 0.0
+    assert max(metrics["omniopd/reference_kl_mean"]) > 0.0
+    assert max(metrics["omniopd/reference_kl_anchor_loss_mean"]) > 0.0
     dist.barrier()
     dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("pad_size", [0, 3])
-def test_reference_kl_loss_callback_uses_current_engine_layout(pad_size: int) -> None:
+def test_reference_kl_loss_callback_uses_current_engine_layout(pad_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VERL_DISABLE_FLASH_ATTN_CE", "1")
     total_nnz = 5
     packed_length = total_nnz + pad_size
     vocab_size = 11
@@ -278,11 +299,18 @@ def test_reference_kl_loss_callback_uses_current_engine_layout(pad_size: int) ->
     micro_batch = TensorDict(
         {
             "input_ids": torch.nested.nested_tensor_from_jagged(input_ids, offsets=offsets),
+            "prompts": input_ids[:1].unsqueeze(0),
+            "responses": input_ids[1:].unsqueeze(0),
+            "attention_mask": torch.ones(1, total_nnz, dtype=torch.long),
+            "response_mask": torch.ones(1, total_nnz - 1, dtype=torch.bool),
         },
-        batch_size=[],
+        batch_size=[1],
     )
+    add_chunk_fields(micro_batch)
     tu.assign_non_tensor(
         micro_batch,
+        dp_size=1,
+        global_batch_size=1,
         use_remove_padding=True,
         pad_mode=DatasetPadMode.NO_PADDING,
         use_fused_kernels=False,
@@ -294,7 +322,8 @@ def test_reference_kl_loss_callback_uses_current_engine_layout(pad_size: int) ->
     engine.use_ulysses_sp = False
     engine.pad_to_length = pad_size > 0
     engine.engine_config = FSDPEngineConfig(pad_to_length=engine.pad_to_length)
-    output = SimpleNamespace(logits=torch.randn(1, packed_length, vocab_size))
+    output = SimpleNamespace(logits=torch.randn(1, packed_length, vocab_size, requires_grad=True))
+    reference_logits = torch.randn_like(output.logits, requires_grad=True)
     output_args = {
         "input_ids_rmpad_rolled": torch.arange(packed_length, dtype=torch.long).remainder(vocab_size),
         "temperature_rmpad": torch.ones(packed_length),
@@ -304,11 +333,11 @@ def test_reference_kl_loss_callback_uses_current_engine_layout(pad_size: int) ->
     def callback(student_logits: torch.Tensor, data: TensorDict) -> dict[str, torch.Tensor]:
         assert student_logits.shape == (1, packed_length, vocab_size)
         assert data is micro_batch
-        return {OMNIOPD_REFERENCE_KL_KEY: torch.arange(packed_length).unsqueeze(0)}
+        return {OMNIOPD_REFERENCE_KL_KEY: compute_reference_forward_kl_full_vocab(student_logits, reference_logits, 2)}
 
     with patch(
         "verl.workers.engine.fsdp.transformer_impl.logprobs_from_logits",
-        return_value=torch.zeros(packed_length),
+        wraps=logprobs_from_logits,
     ) as logprobs:
         model_output = FSDPEngineWithLMHead.prepare_model_outputs(
             engine,
@@ -320,7 +349,18 @@ def test_reference_kl_loss_callback_uses_current_engine_layout(pad_size: int) ->
 
     assert logprobs.call_args.kwargs["inplace_backward"] is False
     assert model_output[OMNIOPD_REFERENCE_KL_KEY].is_nested
-    torch.testing.assert_close(model_output[OMNIOPD_REFERENCE_KL_KEY].values(), torch.arange(total_nnz))
+    expected = compute_reference_forward_kl_full_vocab(
+        output.logits.detach()[0, :total_nnz], reference_logits[0, :total_nnz], token_chunk_size=2
+    )
+    torch.testing.assert_close(model_output[OMNIOPD_REFERENCE_KL_KEY].values(), expected)
+    loss, metrics = combined_loss(make_distillation_config(), model_output, micro_batch)
+    assert metrics["omniopd/audited_token_ratio"] == 0.5
+    loss.backward()
+    assert reference_logits.grad is None
+    assert output.logits.grad is not None
+    token_grads = output.logits.grad.abs().sum(dim=-1)
+    assert (token_grads[0, : total_nnz - 1] > 0).all()
+    assert (token_grads[0, total_nnz - 1 :] == 0).all()
     tu.assign_non_tensor(micro_batch, use_fused_kernels=True)
     with pytest.raises(ValueError, match="omniopd reference KL requires unfused logits"):
         engine.prepare_model_inputs(micro_batch)
@@ -350,13 +390,16 @@ def test_megatron_reference_forward_kl_uses_vocab_parallel_all_reduce() -> None:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size <= 1:
         pytest.skip("requires torchrun with WORLD_SIZE > 1")
-    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
-        pytest.skip("requires CUDA devices for every torchrun rank")
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
+    if torch.cuda.is_available():
+        if torch.cuda.device_count() < int(os.environ.get("LOCAL_WORLD_SIZE", world_size)):
+            pytest.skip("requires CUDA devices for every local torchrun rank")
+        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
     created_process_group = False
     if not dist.is_initialized():
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
         created_process_group = True
     try:
         rank = dist.get_rank()
@@ -366,25 +409,29 @@ def test_megatron_reference_forward_kl_uses_vocab_parallel_all_reduce() -> None:
         batch_size = 2
         seq_len = 4
         shard_size = VOCAB_SIZE // world_size
-        full_student = torch.randn(batch_size, seq_len, VOCAB_SIZE, device="cuda")
-        full_ref = torch.randn(batch_size, seq_len, VOCAB_SIZE, device="cuda")
+        full_student = torch.randn(batch_size, seq_len, VOCAB_SIZE, device=device)
+        full_ref = torch.randn(batch_size, seq_len, VOCAB_SIZE, device=device)
         dist.broadcast(full_student, src=0)
         dist.broadcast(full_ref, src=0)
         full_student = full_student.detach().requires_grad_(True)
-        full_ref_log_probs = F.log_softmax(full_ref.detach(), dim=-1)
-        full_student_log_probs = F.log_softmax(full_student, dim=-1)
-        full_kl = (full_ref_log_probs.exp() * (full_ref_log_probs - full_student_log_probs)).sum(dim=-1)
+        full_kl = compute_reference_forward_kl_full_vocab(full_student, full_ref, token_chunk_size=2)
         full_kl.sum().backward()
         shard_start = rank * shard_size
         shard_end = shard_start + shard_size
         local_student = full_student.detach()[..., shard_start:shard_end].clone().requires_grad_(True)
-        local_ref = full_ref[..., shard_start:shard_end].detach().clone()
-        with patch(
-            "verl.experimental.omniopd.reference_kl.get_megatron_tensor_model_parallel_group",
-            return_value=dist.group.WORLD,
+        local_ref = full_ref[..., shard_start:shard_end].detach().requires_grad_(True)
+        processor = OmniOPDReferenceKLProcessor(local_student, token_chunk_size=2, backend="megatron")
+        with (
+            patch(
+                "verl.experimental.omniopd.reference_kl.get_megatron_tensor_model_parallel_group",
+                return_value=dist.group.WORLD,
+            ),
+            torch.no_grad(),
         ):
-            parallel_kl = compute_reference_forward_kl_vocab_parallel(local_student, local_ref, token_chunk_size=2)
+            parallel_kl = processor(student_logits=local_ref)[OMNIOPD_REFERENCE_KL_KEY]
         parallel_kl.sum().backward()
+        assert local_ref.grad is None
+        assert full_student.grad is not None
         torch.testing.assert_close(parallel_kl, full_kl.detach(), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(
             local_student.grad,

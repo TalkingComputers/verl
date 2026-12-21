@@ -73,8 +73,12 @@ def validate_omniopd_trainer_config(
     if not has_initial_actor_reference_policy:
         raise ValueError("omniopd_chunk requires the reference policy to be the frozen initial actor checkpoint")
     ensure_omniopd_reference_kl_strategy_supported(
-        config.actor_rollout_ref.actor.strategy,
+        actor.strategy,
         allow_megatron=bool(config.distillation.omniopd.reference_kl.get("enable_megatron", False)),
+        actor_pipeline_size=actor.get("megatron", {}).get("pipeline_model_parallel_size", 1),
+        reference_pipeline_size=config.actor_rollout_ref.get("ref", {})
+        .get("megatron", {})
+        .get("pipeline_model_parallel_size", 1),
     )
     if config.actor_rollout_ref.model.get("use_fused_kernels", False):
         raise ValueError("omniopd_chunk reference KL requires actor_rollout_ref.model.use_fused_kernels=False")

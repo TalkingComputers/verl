@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, AbstractSet, Any, AsyncIterator, NotRequired, Optional, Protocol, TypedDict
 from uuid import uuid4
 
+from verl.experimental.agent_loop.agent_loop import AgentLoopBase
 from verl.experimental.omniopd.scoring_text import prepare_omniopd_scoring_text
 from verl.experimental.omniopd.teacher_metrics import (
     OmniOPDProviderUsageValue,
@@ -38,8 +39,11 @@ from verl.experimental.omniopd.teacher_prefix import (
     OmniOPDTeacherRuntime,
     OmniOPDTeacherRuntimeCache,
     render_teacher_prefix_ids,
+    render_teacher_text,
+    validate_prefix_ids,
 )
 from verl.utils.misc.import_utils import load_extern_object
+from verl.utils.tokenizer.tokenizer import build_multimodal_processor_inputs, normalize_token_ids
 
 if TYPE_CHECKING:
     from verl.workers.config import DistillationTeacherModelConfig
@@ -177,6 +181,7 @@ async def call_teacher_generate_with_retry(
     retry_delay: float,
     multi_modal_data: Optional[dict[str, Any]] = None,
     mm_processor_kwargs: Optional[dict[str, Any]] = None,
+    video_features: list[dict[str, object]] | None = None,
 ) -> tuple[list[int], OmniOPDTeacherMetrics]:
     if not math.isfinite(timeout) or timeout <= 0.0:
         raise ValueError("teacher_rollout.request_timeout must be greater than 0")
@@ -189,8 +194,8 @@ async def call_teacher_generate_with_retry(
     retryable_errors = (asyncio.TimeoutError, TimeoutError, ConnectionError)
     multimodal_payload = extract_teacher_multimodal_payload(multi_modal_data)
     processor_options: dict[str, object] = {}
-    if multimodal_payload.video_data and multi_modal_data and multi_modal_data.get("mm_processor_output"):
-        processor_options["mm_processor_output"] = multi_modal_data["mm_processor_output"]
+    if video_features is not None:
+        processor_options["mm_processor_output"] = video_features
 
     for attempt_index in range(max_attempts):
         if attempt_index > 0:
@@ -272,6 +277,42 @@ def validate_teacher_multimodal_value(value: object) -> list[Any] | None:
     return value
 
 
+def prepare_teacher_prefixes(
+    runtime: OmniOPDTeacherRuntime,
+    cache: OmniOPDTeacherPrefixCache,
+    request: OmniOPDTeacherContinuationRequest,
+) -> list[tuple[list[int], list[dict[str, object]] | None]]:
+    media = extract_teacher_multimodal_payload(request.multi_modal_data)
+    if not (media.image_data or media.video_data or media.audio_data):
+        ids = render_teacher_prefix_ids(runtime, cache, request.prefix_contexts, max_new_tokens=request.max_tokens)
+        return [(prefix, None) for prefix in ids]
+    processor = runtime.processing_class
+    if not callable(processor) or not hasattr(processor, "tokenizer"):
+        raise ValueError("multimodal teacher replay requires a teacher processor")
+    backend = runtime.model_config.inference.name
+    if backend == "sglang" and media.audio_data:
+        raise ValueError("SGLang teacher replay does not support audio")
+    prefixes: list[tuple[list[int], list[dict[str, object]] | None]] = []
+    for context in request.prefix_contexts:
+        processed = build_multimodal_processor_inputs(
+            processor,
+            text=[render_teacher_text(runtime, context)],
+            images=media.image_data or None,
+            videos=media.video_data or None,
+            audio=media.audio_data or None,
+            mm_processor_kwargs={**(request.mm_processor_kwargs or {}), "add_special_tokens": False},
+        )
+        prefix = normalize_token_ids(processed["input_ids"])
+        validate_prefix_ids(runtime, prefix, context, request.max_tokens)
+        features = None
+        if backend == "sglang" and media.video_data:
+            features = AgentLoopBase.build_sglang_video_payload(media.video_data, processed)
+            if not features:
+                raise ValueError("SGLang video replay requires teacher video processor features")
+        prefixes.append((prefix, features))
+    return prefixes
+
+
 def get_teacher_semaphore_set(
     semaphore_sets: MutableMapping[asyncio.AbstractEventLoop, OmniOPDTeacherSemaphoreSet],
     teacher_concurrency: int,
@@ -339,12 +380,7 @@ class DefaultVerlTeacherContinuationProvider:
             raise ValueError("teacher_rollout concurrency exceeds teacher inference server max_connections")
 
         teacher_runtime = self.runtime_cache.get_runtime(request.teacher_route)
-        prefix_ids_by_chunk = render_teacher_prefix_ids(
-            teacher_runtime,
-            self.prefix_cache,
-            request.prefix_contexts,
-            max_new_tokens=request.max_tokens,
-        )
+        prefixes = prepare_teacher_prefixes(teacher_runtime, self.prefix_cache, request)
         sampling_params = make_teacher_rollout_sampling_params(
             request.max_tokens,
             request.temperature,
@@ -371,9 +407,10 @@ class DefaultVerlTeacherContinuationProvider:
                     prefix_ids,
                     sampling_params,
                     request,
+                    video_features,
                 )
             )
-            for chunk_index, prefix_ids in enumerate(prefix_ids_by_chunk)
+            for chunk_index, (prefix_ids, video_features) in enumerate(prefixes)
             for rollout_index in range(request.rollout_count)
         ]
         try:
@@ -386,17 +423,17 @@ class DefaultVerlTeacherContinuationProvider:
             raise
 
         generated_ids_by_chunk: list[list[list[int]]] = [
-            [[] for rollout_index in range(request.rollout_count)] for chunk_index in prefix_ids_by_chunk
+            [[] for rollout_index in range(request.rollout_count)] for chunk_index in prefixes
         ]
         generated_lengths_by_chunk: list[list[int]] = [
-            [0 for rollout_index in range(request.rollout_count)] for chunk_index in prefix_ids_by_chunk
+            [0 for rollout_index in range(request.rollout_count)] for chunk_index in prefixes
         ]
         metrics_items: list[OmniOPDTeacherMetrics] = []
         for chunk_index, rollout_index, generated_ids, metrics in gathered:
             validate_generated_ids(generated_ids, request)
             generated_ids_by_chunk[chunk_index][rollout_index] = generated_ids
             generated_lengths_by_chunk[chunk_index][rollout_index] = len(generated_ids)
-            metrics["prefix_token_lengths"].append(len(prefix_ids_by_chunk[chunk_index]))
+            metrics["prefix_token_lengths"].append(len(prefixes[chunk_index][0]))
             metrics["generated_token_count"] = len(generated_ids)
             metrics["projected_generated_token_count"] = request.max_tokens
             metrics["generated_token_count_is_measured"] = True
@@ -425,6 +462,7 @@ class DefaultVerlTeacherContinuationProvider:
         prefix_ids: list[int],
         sampling_params: Mapping[str, object],
         request: OmniOPDTeacherContinuationRequest,
+        video_features: list[dict[str, object]] | None = None,
     ) -> tuple[int, int, list[int], OmniOPDTeacherMetrics]:
         route_semaphore = semaphore_set.route_semaphores.get(route_key)
         async with maybe_acquire_teacher_semaphore(route_semaphore):
@@ -439,6 +477,7 @@ class DefaultVerlTeacherContinuationProvider:
                     retry_delay=request.retry_delay,
                     multi_modal_data=request.multi_modal_data,
                     mm_processor_kwargs=request.mm_processor_kwargs,
+                    video_features=video_features,
                 )
         return chunk_index, rollout_index, generated_ids, metrics
 

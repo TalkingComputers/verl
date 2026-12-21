@@ -271,7 +271,14 @@ async def build_omniopd_tensors_for_batch(
             )
         )
 
-    gathered_results = await asyncio.gather(*coroutines) if coroutines else []
+    tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
+    try:
+        gathered_results = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     if hasattr(builder, "omniopd_config"):
         max_chunks = int(builder.omniopd_config.chunking.max_chunks)
     else:

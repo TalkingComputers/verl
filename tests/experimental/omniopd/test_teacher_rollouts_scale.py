@@ -14,6 +14,9 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from verl.experimental.omniopd.chunking import OmniOPDChunk
 from verl.experimental.omniopd.teacher_prefix import Message, OmniOPDTeacherRuntime, build_teacher_prefix_contexts
@@ -119,6 +122,7 @@ def make_model_config() -> SimpleNamespace:
     return SimpleNamespace(
         model_path="scale-teacher",
         inference=SimpleNamespace(
+            name="vllm",
             max_model_len=4096,
             server=SimpleNamespace(max_connections=ROUTE_CONCURRENCY),
         ),
@@ -138,7 +142,8 @@ def make_chunks() -> list[OmniOPDChunk]:
     ]
 
 
-def test_default_teacher_provider_handles_paper_scale_continuations_and_long_prefixes() -> None:
+@pytest.mark.parametrize("with_media", [False, True])
+def test_default_teacher_provider_handles_paper_scale_continuations_and_long_prefixes(with_media: bool) -> None:
     async def run_test() -> None:
         raw_prompt = [
             Message(role="system", content="S" * 128),
@@ -147,6 +152,21 @@ def test_default_teacher_provider_handles_paper_scale_continuations_and_long_pre
         response_ids = [ord("a") + (index % 26) for index in range(RESPONSE_LENGTH)]
         chunks = make_chunks()
         processing_class = ScaleTeacherProcessingClass()
+
+        def process(text: list[str], **kwargs: object) -> dict[str, list[int]]:
+            assert kwargs["images"] == ["image"] and kwargs["videos"] == ["video"]
+            assert kwargs["audio"] == ["audio"] and kwargs["size"] == 224
+            assert kwargs["sampling_rate"] == 16000
+            assert kwargs["add_special_tokens"] is False
+            return {"input_ids": processing_class.encode(text[0], add_special_tokens=False)}
+
+        processor = Mock(
+            tokenizer=processing_class,
+            feature_extractor=SimpleNamespace(sampling_rate=16000),
+            apply_chat_template=processing_class.apply_chat_template,
+            decode=processing_class.decode,
+            side_effect=process,
+        )
         teacher_client = ScaleTeacherClient()
         route = TeacherClientRoute("default", make_model_config(), teacher_client)
         prefix_contexts = build_teacher_prefix_contexts(
@@ -167,7 +187,7 @@ def test_default_teacher_provider_handles_paper_scale_continuations_and_long_pre
             key="default",
             model_config=route.model_config,
             client=teacher_client,
-            processing_class=processing_class,
+            processing_class=processor if with_media else processing_class,
             apply_chat_template_kwargs={"enable_thinking": False},
         )
         request = OmniOPDTeacherContinuationRequest(
@@ -183,8 +203,8 @@ def test_default_teacher_provider_handles_paper_scale_continuations_and_long_pre
             request_timeout=5.0,
             max_attempts=1,
             retry_delay=0.0,
-            multi_modal_data={"image": ["image"], "video": ["video"], "audio": ["audio"]},
-            mm_processor_kwargs={"size": 224},
+            multi_modal_data={"image": ["image"], "video": ["video"], "audio": ["audio"]} if with_media else None,
+            mm_processor_kwargs={"size": 224} if with_media else None,
         )
 
         first_batch = await provider.generate_batch(request)
@@ -212,11 +232,13 @@ def test_default_teacher_provider_handles_paper_scale_continuations_and_long_pre
             assert max(metrics["prefix_token_lengths"]) < route.model_config.inference.max_model_len
 
         assert chat_template_calls_after_first_batch == MAX_CHUNKS
-        assert len(processing_class.calls) == chat_template_calls_after_first_batch
+        renders = 2 if with_media else 1
+        assert len(processing_class.calls) == renders * MAX_CHUNKS
+        assert processor.call_count == (2 * MAX_CHUNKS if with_media else 0)
         assert all(call["messages_are_dicts"] for call in processing_class.calls)
         assert all(call["message_count"] == len(raw_prompt) for call in processing_class.calls)
         prompt_length = len("system:|user:|assistant:") + 128 + PROMPT_TEXT_LENGTH
-        assert processing_class.encoded_lengths == [prompt_length + chunk["start_token"] for chunk in chunks]
+        assert processing_class.encoded_lengths == [prompt_length + chunk["start_token"] for chunk in chunks] * renders
         assert len(teacher_client.calls) == 2 * MAX_CHUNKS * ROLLOUTS_PER_CHUNK
         assert len({call["request_id"] for call in teacher_client.calls}) == len(teacher_client.calls)
         assert teacher_client.max_active_count <= ROUTE_CONCURRENCY
@@ -225,9 +247,8 @@ def test_default_teacher_provider_handles_paper_scale_continuations_and_long_pre
         assert all(call["sampling_params"]["max_tokens"] == CHUNK_TOKEN_COUNT for call in teacher_client.calls)
         assert all(call["sampling_params"]["min_tokens"] == CHUNK_TOKEN_COUNT for call in teacher_client.calls)
         assert all(call["sampling_params"]["ignore_eos"] is False for call in teacher_client.calls)
-        assert all(call["image_data"] == ["image"] for call in teacher_client.calls)
-        assert all(call["video_data"] == ["video"] for call in teacher_client.calls)
-        assert all(call["audio_data"] == ["audio"] for call in teacher_client.calls)
+        for kind in ("image", "video", "audio"):
+            assert all(call[f"{kind}_data"] == ([kind] if with_media else None) for call in teacher_client.calls)
         assert prefix_contexts[0].partial_assistant_text == ""
         assert prefix_contexts[-1].partial_assistant_text == ScaleStudentTokenizer().decode(
             response_ids[: chunks[-1]["start_token"]], skip_special_tokens=True

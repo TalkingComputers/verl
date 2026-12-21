@@ -197,6 +197,50 @@ def test_metadata_from_tq_row_requires_materialized_optional_fields():
 
 
 @pytest.mark.asyncio
+async def test_failed_sample_drains_other_teacher_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = asyncio.Event()
+    drained = asyncio.Event()
+    builder = FakeBuilder()
+
+    async def build_sample(data_source: str, **kwargs: object) -> None:
+        if data_source == "invalid":
+            await started.wait()
+            raise ValueError("invalid teacher response")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            drained.set()
+
+    monkeypatch.setattr(builder, "build_sample", build_sample)
+    rows = [
+        {
+            "data_source": source,
+            "raw_prompt": [{"role": "user", "content": "solve"}],
+            "extra_info": {},
+            "agent_name": "single_turn_agent",
+        }
+        for source in ("invalid", "pending")
+    ]
+    tokens = torch.ones((2, 1), dtype=torch.long)
+    with pytest.raises(ValueError, match="invalid teacher response"):
+        await build_omniopd_tensors_for_batch(
+            builder=builder,
+            batch_tags=[{}, {}],
+            teacher_key=None,
+            prompts=tokens,
+            prompt_mask=tokens,
+            responses=tokens,
+            response_mask=tokens,
+            student_log_probs=-tokens.float(),
+            token_entropies=tokens.float(),
+            tq_data=list_of_dict_to_tensordict(rows),
+            required_metadata_keys=("data_source", "raw_prompt"),
+        )
+    assert drained.is_set()
+
+
+@pytest.mark.asyncio
 async def test_build_omniopd_tensors_for_batch_skips_padding_rows():
     builder = FakeBuilder()
     tq_data = list_of_dict_to_tensordict(

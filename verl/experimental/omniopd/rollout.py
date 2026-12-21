@@ -130,6 +130,7 @@ class OmniOPDRolloutBuilder:
                 response_role_mask=response_role_mask,
                 tool_schema_policy=str(agent_context.tool_schema_policy),
                 max_prefix_messages=int(agent_context.max_prefix_messages),
+                include_tool_results=bool(agent_context.include_tool_results),
             )
             provider = getattr(self.teacher_rollout_manager, "continuation_provider", None)
             if getattr(provider, "requires_non_whitespace_prefill", False):

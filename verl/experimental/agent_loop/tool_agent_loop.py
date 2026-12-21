@@ -56,8 +56,6 @@ def serialize_omniopd_value(value: Any) -> Any:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json", exclude_none=True)
     if isinstance(value, Mapping):
-        if value.get("type") in ("image", "video", "audio"):
-            return {"type": value["type"]}
         return {str(key): serialize_omniopd_value(item) for key, item in value.items()}
     if isinstance(value, list | tuple):
         return [serialize_omniopd_value(item) for item in value]
@@ -315,6 +313,8 @@ class ToolAgentLoop(AgentLoopBase):
     def finalize_omniopd_capture(self, agent_data: AgentData) -> None:
         if not agent_data.omniopd_capture_enabled:
             return
+        from verl.experimental.omniopd.teacher_prefix import to_chat_template_dict
+
         response_length = min(len(agent_data.response_mask), self.response_length)
         covered_tokens = len(agent_data.omniopd_response_role_mask)
         if covered_tokens < response_length:
@@ -336,14 +336,17 @@ class ToolAgentLoop(AgentLoopBase):
             if start_token >= response_length or end_token <= start_token:
                 continue
             spans.append({**span, "start_token": start_token, "end_token": end_token})
-            snapshots.append(snapshot)
-            assistant_messages.append(assistant_message)
+            snapshots.append([to_chat_template_dict(message) for message in snapshot])
+            assistant_messages.append(to_chat_template_dict(assistant_message))
+        tool_results = [
+            [to_chat_template_dict(message) for message in group] for group in agent_data.omniopd_tool_result_messages
+        ]
         agent_data.extra_fields.update(
             {
                 "omniopd_assistant_turn_spans": serialize_omniopd_value(spans),
                 "omniopd_message_snapshots": serialize_omniopd_value(snapshots),
                 "omniopd_assistant_messages": serialize_omniopd_value(assistant_messages),
-                "omniopd_tool_result_messages": serialize_omniopd_value(agent_data.omniopd_tool_result_messages),
+                "omniopd_tool_result_messages": serialize_omniopd_value(tool_results),
                 "omniopd_active_tool_schemas": serialize_omniopd_value(agent_data.omniopd_active_tool_schemas),
                 "omniopd_all_tool_schemas": serialize_omniopd_value(agent_data.omniopd_all_tool_schemas),
                 "omniopd_response_role_mask": list(agent_data.omniopd_response_role_mask[:response_length]),

@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TypedDict
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from tokenizers import Tokenizer, decoders, models, processors
@@ -44,7 +46,9 @@ from verl.experimental.omniopd.teacher_provider import (
     make_teacher_rollout_sampling_params,
 )
 from verl.experimental.omniopd.teacher_rollout import OmniOPDTeacherRolloutManager, visible_teacher_media
+from verl.experimental.teacher_loop.teacher_model import MultiTeacherModelManager
 from verl.workers.rollout.replica import TokenOutput
+from verl.workers.rollout.sglang.utils.sglang_utils import build_sglang_image_payload
 
 
 class StudentTokenizer:
@@ -237,6 +241,7 @@ def make_model_config(model_path: str = "teacher", max_model_len: int | None = 6
     return SimpleNamespace(
         model_path=model_path,
         inference=SimpleNamespace(
+            name="vllm",
             max_model_len=max_model_len,
             server=SimpleNamespace(max_connections=max_connections),
         ),
@@ -842,8 +847,6 @@ def test_generate_one_rollout_does_not_hold_global_semaphore_while_waiting_for_r
 async def test_builtin_provider_distinguishes_immediate_eos_from_failed_generation(
     monkeypatch: pytest.MonkeyPatch, reason: str | None
 ) -> None:
-    from dataclasses import replace
-
     client = TeacherClient([])
     calls: list[str] = []
 
@@ -1104,16 +1107,89 @@ def test_load_teacher_continuation_provider_loads_external_provider_without_adap
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("student", "teacher"), [("vllm", "sglang"), ("sglang", "vllm")])
+async def test_mixed_backend_teacher_processes_media_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, student: str, teacher: str
+) -> None:
+    model = make_model_config(max_model_len=128)
+    model.inference.name = teacher
+    server = Mock()
+    send = AsyncMock(return_value=TokenOutput(token_ids=[65], stop_reason="completed"))
+    server.generate.remote = send
+    balancer = Mock()
+    balancer.require_acquire_fields.remote = AsyncMock(return_value=[])
+    balancer.require_release_fields.remote = AsyncMock(return_value=[])
+    balancer.acquire_server.remote = AsyncMock(return_value=("server", server))
+    manager = Mock(spec=MultiTeacherModelManager)
+    manager.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(name=student)))
+    manager.distillation_config = SimpleNamespace(teacher_models={"default": model})
+    manager.teacher_model_managers = {"default": SimpleNamespace(load_balancer_handle=balancer)}
+    client = MultiTeacherModelManager.get_client(manager)["default"]
+    route = TeacherClientRoute("default", model, client)
+    processor = Mock(
+        image_token="<image>",
+        image_token_id=42,
+        image_processor=SimpleNamespace(model_input_names=["pixel_values"]),
+        tokenizer=TeacherTokenizer(),
+        decode=TeacherTokenizer().decode,
+        return_value={
+            "input_ids": [[1, 42, 42, 42, 2, 65]],
+            "pixel_values": ["teacher image"],
+            "pixel_values_videos": ["teacher video"],
+            "video_grid_thw": [[1, 2, 2]],
+        },
+    )
+    processor.apply_chat_template.return_value = "<image><video>assistant:"
+    monkeypatch.setattr("verl.experimental.omniopd.teacher_prefix.hf_processor", lambda path: processor)
+    provider = DefaultVerlTeacherContinuationProvider(1, {}, frozenset({"default"}), 4, {})
+    media = {"images": ["raw image"], "videos": ["raw video"], "mm_processor_output": ["wrong student features"]}
+    options = {"images_kwargs": {"max_pixels": 2048}}
+    request = make_request(prefix_context_count=2, rollout_count=1)
+    context = request.prefix_contexts[1]
+    request = replace(
+        request, prefix_contexts=(context,), teacher_route=route, multi_modal_data=media, mm_processor_kwargs=options
+    )
+    await provider.generate_batch(request)
+    processor.assert_called_once_with(
+        text=["<image><video>assistant:A"],
+        images=media["images"],
+        videos=media["videos"],
+        return_tensors="pt",
+        add_special_tokens=False,
+        **options,
+    )
+    assert send.await_args is not None
+    sent = send.await_args.kwargs
+    assert sent["prompt_ids"] == [1, 42, 42, 42, 2, 65]
+    assert sent["mm_processor_kwargs"] == options
+    assert not provider.prefix_cache.entries
+    if teacher == "sglang":
+        assert sent["video_data"] == [
+            {"format": "processor_output", "pixel_values_videos": ["teacher video"], "video_grid_thw": [[1, 2, 2]]}
+        ]
+        assert build_sglang_image_payload(processor, sent["image_data"], sent["prompt_ids"], options) == [
+            {"format": "processor_output", "pixel_values": ["teacher image"]}
+        ]
+    else:
+        assert sent["video_data"] == ["raw video"]
+    processor.return_value["input_ids"] = [[1, 42, 42, 2, 65]]
+    await provider.generate_batch(replace(request, multi_modal_data={**media, "images": ["smaller"]}))
+    assert send.await_args.kwargs["prompt_ids"] == [1, 42, 42, 2, 65]
+
+
 def test_default_verl_teacher_provider_generates_decoded_texts_with_admission_control(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run_test() -> None:
-        processing_class = TeacherProcessingClass()
-        monkeypatch.setattr("verl.experimental.omniopd.teacher_prefix.hf_processor", lambda model_path: None)
-        monkeypatch.setattr(
-            "verl.experimental.omniopd.teacher_prefix.hf_tokenizer",
-            lambda model_path: processing_class,
+        tokenizer = TeacherTokenizer()
+        processor = Mock(
+            tokenizer=tokenizer,
+            decode=tokenizer.decode,
+            side_effect=lambda text, **kwargs: {"input_ids": tokenizer.encode(text[0], add_special_tokens=False)},
         )
+        processor.apply_chat_template = TeacherProcessingClass().apply_chat_template
+        monkeypatch.setattr("verl.experimental.omniopd.teacher_prefix.hf_processor", lambda model_path: processor)
         client = TeacherClient([[65, 66], [67, 68], [69, 70], [71, 72]])
         route = TeacherClientRoute("default", make_model_config(max_connections=2), client)
         contexts = build_teacher_prefix_contexts(
@@ -1345,7 +1421,6 @@ def test_real_small_teacher_continuation_server_smoke(monkeypatch: pytest.Monkey
     ray = pytest.importorskip("ray")
 
     from verl.experimental.teacher_loop import teacher_model as teacher_model_module
-    from verl.experimental.teacher_loop.teacher_model import MultiTeacherModelManager
     from verl.workers.config import (
         DistillationConfig,
         DistillationLossConfig,

@@ -91,6 +91,7 @@ class OmniOPDTeacherPrefixContext:
     assistant_message: Mapping[str, object] | None = None
     tool_result_messages: tuple[Mapping[str, object], ...] = ()
     tool_schema_policy: str = "none"
+    include_tool_results: bool = True
 
 
 class OmniOPDTeacherPrefixCache:
@@ -132,6 +133,7 @@ def build_teacher_prefix_contexts(
     response_role_mask: object = None,
     tool_schema_policy: str = "none",
     max_prefix_messages: int | None = None,
+    include_tool_results: bool = True,
 ) -> list[OmniOPDTeacherPrefixContext]:
     tool_schemas = select_tool_schemas(tool_schema_policy, active_tool_schemas, all_tool_schemas)
     if assistant_turn_spans and message_snapshots:
@@ -149,6 +151,7 @@ def build_teacher_prefix_contexts(
             response_role_mask=response_role_mask,
             tool_schema_policy=tool_schema_policy,
             max_prefix_messages=max_prefix_messages,
+            include_tool_results=include_tool_results,
         )
     return build_single_turn_prefix_contexts(
         raw_prompt=raw_prompt,
@@ -158,6 +161,7 @@ def build_teacher_prefix_contexts(
         agent_name=agent_name,
         tool_schemas=tool_schemas,
         tool_schema_policy=tool_schema_policy,
+        include_tool_results=include_tool_results,
     )
 
 
@@ -169,6 +173,7 @@ def build_single_turn_prefix_contexts(
     agent_name: str | None,
     tool_schemas: tuple[Mapping[str, object], ...] = (),
     tool_schema_policy: str = "none",
+    include_tool_results: bool = True,
 ) -> list[OmniOPDTeacherPrefixContext]:
     if not chunks:
         raise ValueError("omniopd chunks must not be empty")
@@ -185,7 +190,11 @@ def build_single_turn_prefix_contexts(
             raise ValueError("chunk start_token must be in [0, len(response_ids)]")
         response_prefix_ids = tuple(int(token_id) for token_id in response_ids[:start_token])
         partial_assistant_text = student_tokenizer.decode(list(response_prefix_ids), skip_special_tokens=True)
-        messages: list[Mapping[str, object]] = [to_chat_template_dict(message) for message in raw_prompt_tuple]
+        messages: list[Mapping[str, object]] = [
+            to_chat_template_dict(message)
+            for message in raw_prompt_tuple
+            if include_tool_results or message.role != "tool"
+        ]
         if partial_assistant_text:
             messages.append({"role": "assistant", "content": partial_assistant_text})
         contexts.append(
@@ -197,6 +206,7 @@ def build_single_turn_prefix_contexts(
                 partial_assistant_text=partial_assistant_text,
                 tool_schemas=tool_schemas,
                 tool_schema_policy=tool_schema_policy,
+                include_tool_results=include_tool_results,
             )
         )
     return contexts
@@ -216,6 +226,7 @@ def build_message_span_prefix_contexts(
     response_role_mask: object,
     tool_schema_policy: str,
     max_prefix_messages: int | None,
+    include_tool_results: bool = True,
 ) -> list[OmniOPDTeacherPrefixContext]:
     if not chunks:
         raise ValueError("omniopd chunks must not be empty")
@@ -230,7 +241,7 @@ def build_message_span_prefix_contexts(
     spans = list(assistant_turn_spans)
     snapshots = list(message_snapshots)
     assistant_message_list = list(assistant_messages)
-    tool_result_message_list = list(tool_result_messages)
+    tool_result_message_list = list(tool_result_messages) if include_tool_results else []
     role_mask = list(response_role_mask)
     if len(spans) != len(snapshots):
         raise ValueError("omniopd assistant_turn_spans and message_snapshots must have the same length")
@@ -252,6 +263,8 @@ def build_message_span_prefix_contexts(
         turn_prefix_ids = tuple(int(token_id) for token_id in response_ids[turn_start:start_token])
         partial_assistant_text = student_tokenizer.decode(list(turn_prefix_ids), skip_special_tokens=True)
         snapshot_messages = tuple(to_chat_template_dict(message) for message in snapshots[turn_index])
+        if not include_tool_results:
+            snapshot_messages = tuple(message for message in snapshot_messages if message["role"] != "tool")
         messages: list[Mapping[str, object]] = list(snapshot_messages)
         if partial_assistant_text:
             messages.append({"role": "assistant", "content": partial_assistant_text})
@@ -279,6 +292,7 @@ def build_message_span_prefix_contexts(
                 partial_assistant_text=partial_assistant_text,
                 tool_schemas=tool_schemas,
                 tool_schema_policy=tool_schema_policy,
+                include_tool_results=include_tool_results,
                 chunk_role=chunk_role,
                 assistant_turn_index=turn_index,
                 assistant_turn_span=span,
@@ -398,6 +412,28 @@ def build_teacher_prefix_cache_key(
     return json.dumps(cache_key, sort_keys=True, separators=(",", ":"))
 
 
+def render_teacher_history(
+    teacher_runtime: OmniOPDTeacherRuntime, context: OmniOPDTeacherPrefixContext, *, tokenize: bool
+) -> list[int] | str:
+    history = context.messages[:-1] if context.partial_assistant_text else context.messages
+    tools = [dict(schema) for schema in context.tool_schemas]
+    return apply_chat_template(
+        teacher_runtime.processing_class,
+        messages_to_chat_template_dicts(history),
+        tokenize=tokenize,
+        add_generation_prompt=True,
+        tools=tools if tools or context.tool_schema_policy != "none" else None,
+        **teacher_runtime.apply_chat_template_kwargs,
+    )
+
+
+def render_teacher_text(teacher_runtime: OmniOPDTeacherRuntime, context: OmniOPDTeacherPrefixContext) -> str:
+    history = render_teacher_history(teacher_runtime, context, tokenize=False)
+    if not isinstance(history, str):
+        raise TypeError("teacher chat template must return text when tokenize=False")
+    return history + context.partial_assistant_text
+
+
 def render_teacher_prefix_ids(
     teacher_runtime: OmniOPDTeacherRuntime,
     prefix_cache: OmniOPDTeacherPrefixCache,
@@ -418,24 +454,14 @@ def render_teacher_prefix_ids(
             prefix_ids_by_chunk.append(cached_ids)
             continue
 
-        partial = prefix_context.partial_assistant_text
-        history = prefix_context.messages[:-1] if partial else prefix_context.messages
-        tools = [dict(schema) for schema in prefix_context.tool_schemas]
         processing_class = teacher_runtime.processing_class
-        render_text = bool(partial) or isinstance(processing_class, ProcessorMixin)
-        tokenized_output = apply_chat_template(
-            processing_class,
-            messages_to_chat_template_dicts(history),
-            tokenize=not render_text,
-            add_generation_prompt=True,
-            tools=tools if tools or prefix_context.tool_schema_policy != "none" else None,
-            **teacher_runtime.apply_chat_template_kwargs,
-        )
-        if render_text:
-            if not isinstance(tokenized_output, str):
-                raise TypeError("teacher chat template must return text when tokenize=False")
+        if prefix_context.partial_assistant_text or isinstance(processing_class, ProcessorMixin):
             tokenizer: PreTrainedTokenizerBase = getattr(processing_class, "tokenizer", processing_class)
-            tokenized_output = tokenizer.encode(tokenized_output + partial, add_special_tokens=False)
+            tokenized_output = tokenizer.encode(
+                render_teacher_text(teacher_runtime, prefix_context), add_special_tokens=False
+            )
+        else:
+            tokenized_output = render_teacher_history(teacher_runtime, prefix_context, tokenize=True)
         prefix_ids = normalize_token_ids(tokenized_output)
         validate_prefix_ids(teacher_runtime, prefix_ids, prefix_context, max_new_tokens)
         prefix_cache.put(cache_key, prefix_ids)

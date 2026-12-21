@@ -83,6 +83,7 @@ class LLMServerClient:
         self,
         config: DictConfig,
         load_balancer_handle: ray.actor.ActorHandle = None,
+        rollout_backend: str | None = None,
         **kwargs,
     ):
         """Initialize the LLMServerClient.
@@ -94,6 +95,7 @@ class LLMServerClient:
                 that manage server routing externally can pass None.
         """
         self.config = config
+        self.rollout_backend = rollout_backend
         self._load_balancer = load_balancer_handle
         # Balancer field declarations, queried lazily once.
         self._lb_require_acquire_fields: list[str] | None = None
@@ -172,13 +174,12 @@ class LLMServerClient:
             # frames -- dropping video beats sending SGLang tensors it cannot parse. vLLM keeps the
             # frames and never enters this branch. Neither server signature accepts **kwargs, so pop.
             mm_processor_output = kwargs.pop("mm_processor_output", None)
-            if self.config.actor_rollout_ref.rollout.name == "sglang":
+            backend = self.rollout_backend or self.config.actor_rollout_ref.rollout.name
+            if backend == "sglang":
                 video_data = mm_processor_output
             # priority is only supported by vLLM rollout server.
             priority = kwargs.pop("priority", 0)
-            priority_kwargs = (
-                {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
-            )
+            priority_kwargs = {"priority": priority} if priority != 0 and backend == "vllm" else {}
             output: TokenOutput = await server.generate.remote(
                 request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
                 prompt_ids=prompt_ids,

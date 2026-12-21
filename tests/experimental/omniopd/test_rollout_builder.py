@@ -192,7 +192,10 @@ async def test_rollout_builder_rejects_multi_turn_agent_missing_spans_with_conti
 
 
 @pytest.mark.asyncio
-async def test_rollout_builder_accepts_tool_agent_with_message_spans(monkeypatch):
+@pytest.mark.parametrize("include_results", [True, False])
+async def test_rollout_builder_accepts_tool_agent_with_message_spans(
+    monkeypatch: pytest.MonkeyPatch, include_results: bool
+) -> None:
     verifier_inputs = []
 
     async def verifier(scoring_input, verifier_kwargs):
@@ -210,6 +213,7 @@ async def test_rollout_builder_accepts_tool_agent_with_message_spans(monkeypatch
                 "audit_token_roles": ["assistant_text"],
                 "include_multimodal_context": False,
                 "tool_schema_policy": "active",
+                "include_tool_results": include_results,
             }
         ),
         FakeTokenizer(),
@@ -242,6 +246,7 @@ async def test_rollout_builder_accepts_tool_agent_with_message_spans(monkeypatch
     assert verifier_inputs[0]["chunk_role"] == "assistant_text"
     assert teacher_manager.calls[0]["agent_name"] == "tool_agent"
     assert teacher_manager.calls[0]["prefix_contexts"][0].assistant_turn_index == 0
+    assert teacher_manager.calls[0]["prefix_contexts"][0].include_tool_results is include_results
 
 
 @pytest.mark.asyncio

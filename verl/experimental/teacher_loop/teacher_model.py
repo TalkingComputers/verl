@@ -224,5 +224,6 @@ class MultiTeacherModelManager:
             teacher_clients[key] = LLMServerClient(
                 config=self.config,
                 load_balancer_handle=manager.load_balancer_handle,
+                rollout_backend=self.distillation_config.teacher_models[key].inference.name,
             )
         return teacher_clients

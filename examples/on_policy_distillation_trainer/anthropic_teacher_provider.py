@@ -57,6 +57,7 @@ RETRYABLE_ANTHROPIC_ERRORS = (
     anthropic.RateLimitError,
     anthropic.InternalServerError,
 )
+Rollout = tuple[str, int, int, OmniOPDTeacherMetrics]
 
 
 class PrefixMessage(TypedDict):
@@ -127,7 +128,11 @@ def convert_tool_schema(schema: Mapping[str, object]) -> ToolParam:
 
 
 def convert_tool_turn(
-    text: str, calls: list[object], messages: Iterator[Mapping[str, object]], seen_ids: set[str]
+    text: str,
+    calls: list[object],
+    messages: Iterator[Mapping[str, object]],
+    seen_ids: set[str],
+    include_tool_results: bool = True,
 ) -> tuple[PrefixMessage, PrefixMessage]:
     uses: list[PrefixBlock] = [{"type": "text", "text": text}] if text else []
     pending: set[str] = set()
@@ -158,7 +163,14 @@ def convert_tool_turn(
         uses.append({"type": "tool_use", "name": name, "id": call_id, "input": arguments})
 
     results: list[PrefixBlock] = []
-    for result_index in range(len(calls)):
+    for use in uses:
+        if use["type"] != "tool_use":
+            continue
+        if not include_tool_results:
+            results.append(
+                {"type": "tool_result", "tool_use_id": use["id"], "content": "[Tool result omitted by configuration]"}
+            )
+            continue
         result = next(messages, None)
         if result is None or result.get("role") != "tool":
             raise ValueError("missing tool result immediately after assistant tool calls")
@@ -175,13 +187,17 @@ def convert_tool_turn(
     return {"role": "assistant", "content": uses}, {"role": "user", "content": results}
 
 
-def convert_prefix_messages(prefix_messages: Sequence[Mapping[str, object]]) -> tuple[str | None, list[PrefixMessage]]:
+def convert_prefix_messages(
+    prefix_messages: Sequence[Mapping[str, object]], include_tool_results: bool = True
+) -> tuple[str | None, list[PrefixMessage]]:
     system_texts: list[str] = []
     converted: list[PrefixMessage] = []
     seen_ids: set[str] = set()
     messages = iter(prefix_messages)
     for message in messages:
         role = message["role"]
+        if role == "tool" and not include_tool_results:
+            continue
         calls = message.get("tool_calls")
         if calls is not None and (not isinstance(calls, list) or role != "assistant"):
             raise ValueError("tool_calls must be a list on an assistant message")
@@ -192,7 +208,7 @@ def convert_prefix_messages(prefix_messages: Sequence[Mapping[str, object]]) -> 
                 raise ValueError("anthropic teacher provider requires system messages to lead the transcript")
             system_texts.append(text)
         elif calls:
-            converted.extend(convert_tool_turn(text, calls, messages, seen_ids))
+            converted.extend(convert_tool_turn(text, calls, messages, seen_ids, include_tool_results))
         elif role == "user" or role == "assistant":
             if converted and converted[-1]["role"] == role:
                 previous = converted[-1]["content"]
@@ -258,7 +274,7 @@ class AnthropicTeacherContinuationProvider:
 
         converted_prefixes: list[TeacherParams] = []
         for context in request.prefix_contexts:
-            system_text, messages = convert_prefix_messages(context.messages)
+            system_text, messages = convert_prefix_messages(context.messages, context.include_tool_results)
             params: TeacherParams = {
                 "model": self.model,
                 "max_tokens": request.max_tokens,
@@ -275,19 +291,33 @@ class AnthropicTeacherContinuationProvider:
                 params["system"] = system_text
             converted_prefixes.append(params)
         semaphore = self.get_semaphore()
-        tasks = [
-            asyncio.create_task(self.generate_chunk_rollouts(semaphore, params, request))
-            for params in converted_prefixes
-        ]
+        failed = asyncio.Event()
+
+        async def generate_rollout(params: TeacherParams, primer: asyncio.Task[Rollout] | None = None) -> Rollout:
+            if primer is not None:
+                await primer
+            try:
+                return await self.generate_one_rollout(semaphore, params, request, failed)
+            except BaseException:
+                failed.set()
+                raise
+
+        tasks: list[asyncio.Task[Rollout]] = []
+        for params in converted_prefixes:
+            primer = asyncio.create_task(generate_rollout(params))
+            tasks.append(primer)
+            tasks.extend(
+                asyncio.create_task(generate_rollout(params, primer))
+                for rollout_index in range(1, request.rollout_count)
+            )
         try:
-            gathered_chunks = await asyncio.gather(*tasks)
+            gathered = await asyncio.gather(*tasks)
         except BaseException:
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
-        gathered = [rollout for chunk_rollouts in gathered_chunks for rollout in chunk_rollouts]
 
         texts: list[list[str]] = []
         generated_token_counts: list[list[int]] = []
@@ -339,31 +369,13 @@ class AnthropicTeacherContinuationProvider:
             "metrics": merged,
         }
 
-    async def generate_chunk_rollouts(
-        self,
-        semaphore: asyncio.Semaphore,
-        params: TeacherParams,
-        request: OmniOPDTeacherContinuationRequest,
-    ) -> list[tuple[str, int, int, OmniOPDTeacherMetrics]]:
-        rollouts: list[tuple[str, int, int, OmniOPDTeacherMetrics]] = [
-            await self.generate_one_rollout(semaphore, params, request)
-        ]
-        if request.rollout_count > 1:
-            remaining = await asyncio.gather(
-                *(
-                    self.generate_one_rollout(semaphore, params, request)
-                    for rollout_index in range(request.rollout_count - 1)
-                )
-            )
-            rollouts.extend(remaining)
-        return rollouts
-
     async def generate_one_rollout(
         self,
         semaphore: asyncio.Semaphore,
         params: TeacherParams,
         request: OmniOPDTeacherContinuationRequest,
-    ) -> tuple[str, int, int, OmniOPDTeacherMetrics]:
+        failed: asyncio.Event,
+    ) -> Rollout:
         call_metrics = empty_teacher_metrics()
         for attempt_index in range(request.max_attempts):
             if attempt_index > 0:
@@ -373,6 +385,8 @@ class AnthropicTeacherContinuationProvider:
             start_time = time.perf_counter()
             try:
                 async with semaphore:
+                    if failed.is_set():
+                        raise asyncio.CancelledError
                     response = await asyncio.wait_for(
                         self.client.messages.create(**params),
                         timeout=request.request_timeout,

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 
 import pytest
 
@@ -104,6 +105,25 @@ def test_tool_agent_omniopd_capture_serializes_assistant_and_tool_context() -> N
     assert agent_data.extra_fields["omniopd_active_tool_schemas"] == [
         {"type": "function", "function": {"name": "search"}}
     ]
+
+
+@pytest.mark.parametrize("kind", ["image", "audio", "video"])
+def test_capture_only_redacts_message_media_blocks(kind: str) -> None:
+    loop = make_loop()
+    data = make_agent_data()
+    data.response_mask = [1, 0]
+    arguments = {"type": kind, "query": "waterfall", "limit": 7, "content": [{"type": kind, "label": "literal"}]}
+    data.tool_calls = [FunctionCall(name="search", arguments=json.dumps(arguments), tool_call_id="search1")]
+    media = {"type": kind, kind: object()}
+    data.omniopd_active_tool_schemas[0]["function"]["parameters"] = {"example": arguments}
+    loop.capture_omniopd_assistant_turn(data, [{"role": "user", "content": [media]}], 0, 1, "")
+    loop.capture_omniopd_tool_results(data, [{"role": "tool", "content": [media]}], 1, 2)
+    loop.finalize_omniopd_capture(data)
+    fields = data.extra_fields
+    assert fields["omniopd_assistant_messages"][0]["tool_calls"][0]["function"]["arguments"] == arguments
+    assert fields["omniopd_active_tool_schemas"][0]["function"]["parameters"]["example"] == arguments
+    assert fields["omniopd_message_snapshots"][0][0]["content"] == [{"type": kind}]
+    assert fields["omniopd_tool_result_messages"][0][0]["content"] == [{"type": kind}]
 
 
 def test_tool_agent_omniopd_capture_clips_spans_to_response_length() -> None:

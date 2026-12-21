@@ -249,10 +249,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             field = output.as_dict()
             field.update(kwargs)
             if not validate and getattr(self, "capture_omniopd_multimodal_context", False):
-                media = dict(output.multi_modal_data or {})
-                if output.mm_processor_output and media.get("videos"):
-                    media["mm_processor_output"] = output.mm_processor_output
-                field["multi_modal_data"] = media or None
+                field["multi_modal_data"] = output.multi_modal_data or None
                 field["mm_processor_kwargs"] = output.mm_processor_kwargs
             else:
                 field.pop("multi_modal_data", None)

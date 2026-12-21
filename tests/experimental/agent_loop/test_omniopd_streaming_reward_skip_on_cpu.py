@@ -185,7 +185,7 @@ async def test_teacher_media_round_trip_is_opt_in(
         assert "multi_modal_data" not in fields.keys()
         return
     row = OmniOPDMetadata.from_tq_row(fields, 0, None, ("data_source", "raw_prompt"))
-    assert row.multi_modal_data == {**output.multi_modal_data, "mm_processor_output": output.mm_processor_output}
+    assert row.multi_modal_data == output.multi_modal_data
     assert row.mm_processor_kwargs == output.mm_processor_kwargs
 
 

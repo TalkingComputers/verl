@@ -59,8 +59,6 @@ def visible_teacher_media(media: dict[str, object], context: OmniOPDTeacherPrefi
         if not isinstance(items, list) or len(items) < count:
             raise ValueError(f"missing {kind} data for multimodal teacher prefix")
         visible[key] = items[:count]
-    if counts["video"] and "mm_processor_output" in media:
-        visible["mm_processor_output"] = media["mm_processor_output"]
     return visible or None
 
 

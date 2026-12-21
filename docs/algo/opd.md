@@ -976,7 +976,11 @@ The built-in provider renders the history up to the assistant generation prompt 
 
 Set `include_multimodal_context=true` to send the student's media to the teacher for training. Multi-turn requests include only media visible at the start of each chunk. Increase `max_prefix_messages` if a multimodal transcript would be truncated. The default keeps raw media out of the teacher payload.
 
+The built-in provider expands media placeholders with the teacher's processor before checking context length. Media requests bypass the text prefix cache. The teacher backend determines video transport: vLLM receives frames and SGLang receives teacher-generated video features. SGLang teacher replay does not support audio.
+
 The [Anthropic example](../../examples/on_policy_distillation_trainer/anthropic_teacher_provider.py) supports text with structured function calls, results and schemas. Use a model that accepts assistant prefill. Anthropic rejects trailing whitespace in prefills, so the trainer leaves those chunks under the reference KL and counts them in `omniopd/unsupported_prefill_count`. The adapter rejects unsupported media and unmatched results before sending a request. An empty natural `end_turn` counts as one sample. Generated tool calls are not text continuations and are rejected.
+
+With `include_tool_results=false`, the Anthropic adapter pairs each tool call with a labeled omission marker instead of sending the result. If a request fails, the trainer cancels pending work and waits for sibling tasks to finish. Requests already received by the provider may still be billed.
 
 ### Metrics
 

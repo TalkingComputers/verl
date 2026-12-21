@@ -966,7 +966,11 @@ distillation.omniopd.agent_context.tool_schema_policy=active
 
 In `message_spans` mode the tool agent loop stores assistant spans, pre-turn snapshots, tool results, tool schemas and token roles in `AgentLoopOutput.extra_fields`. The trainer rejects multi-turn rows without captured spans. Only generated assistant text is audited by default.
 
-Check how the teacher renders partial replies before training. Some chat templates insert extra reasoning markers even if the decoded suffix matches. For tool use, choose a provider that preserves structured calls, results and schemas. The [Anthropic example](../../examples/on_policy_distillation_trainer/anthropic_teacher_provider.py) is for text-only prompts on models that support assistant prefill. It trims trailing whitespace and does not preserve structured tool history.
+The built-in provider renders the history up to the assistant generation prompt and appends the partial reply before tokenizing. This preserves whitespace and open reasoning blocks. `tool_schema_policy=active` and `all` require the corresponding captured schemas. An explicitly empty list is valid.
+
+Set `include_multimodal_context=true` to send the student's media to the teacher for training. Multi-turn requests include only media visible at the start of each chunk. Increase `max_prefix_messages` if a multimodal transcript would be truncated. The default keeps raw media out of the teacher payload.
+
+The [Anthropic example](../../examples/on_policy_distillation_trainer/anthropic_teacher_provider.py) supports text with structured function calls, results and schemas. Use a model that accepts assistant prefill. Anthropic rejects trailing whitespace in prefills, so the trainer leaves those chunks under the reference KL and counts them in `omniopd/unsupported_prefill_count`. The adapter rejects unsupported media and unmatched results before sending a request. An empty natural `end_turn` counts as one sample. Generated tool calls are not text continuations and are rejected.
 
 ### Metrics
 

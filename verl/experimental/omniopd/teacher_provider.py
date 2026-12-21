@@ -187,6 +187,9 @@ async def call_teacher_generate_with_retry(
     metrics = empty_teacher_metrics()
     retryable_errors = (asyncio.TimeoutError, TimeoutError, ConnectionError)
     multimodal_payload = extract_teacher_multimodal_payload(multi_modal_data)
+    processor_options: dict[str, object] = {}
+    if multimodal_payload.video_data and multi_modal_data and multi_modal_data.get("mm_processor_output"):
+        processor_options["mm_processor_output"] = multi_modal_data["mm_processor_output"]
 
     for attempt_index in range(max_attempts):
         if attempt_index > 0:
@@ -203,6 +206,7 @@ async def call_teacher_generate_with_retry(
                     video_data=multimodal_payload.video_data,
                     audio_data=multimodal_payload.audio_data,
                     mm_processor_kwargs=mm_processor_kwargs,
+                    **processor_options,
                 ),
                 timeout=timeout,
             )

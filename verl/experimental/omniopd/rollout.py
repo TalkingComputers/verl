@@ -27,7 +27,7 @@ from verl.experimental.omniopd.chunking import (
 )
 from verl.experimental.omniopd.scoring_text import prepare_omniopd_scoring_text
 from verl.experimental.omniopd.teacher_metrics import empty_teacher_metrics
-from verl.experimental.omniopd.teacher_prefix import Message, build_teacher_prefix_contexts
+from verl.experimental.omniopd.teacher_prefix import Message, OmniOPDTeacherPrefixContext, build_teacher_prefix_contexts
 from verl.experimental.omniopd.teacher_rollout import OmniOPDTeacherRolloutManager
 from verl.experimental.omniopd.verification import empty_verifier_metrics, load_omniopd_verifier, verify_omniopd_chunks
 
@@ -112,15 +112,9 @@ class OmniOPDRolloutBuilder:
                 chunk_token_count=chunking_config.token_count,
                 tokenizer=self.tokenizer,
             )
-        student_priors = [
-            math.exp(
-                sum(student_log_probs[chunk["start_token"] : chunk["end_token"]])
-                / (chunk["end_token"] - chunk["start_token"])
-            )
-            for chunk in chunks
-        ]
+        selected_count = len(chunks)
+        prefix_contexts: list[OmniOPDTeacherPrefixContext] = []
         if chunks:
-            teacher_config = self.omniopd_config.teacher_rollout
             prefix_contexts = build_teacher_prefix_contexts(
                 raw_prompt=raw_prompt,
                 response_ids=response_ids,
@@ -137,6 +131,21 @@ class OmniOPDRolloutBuilder:
                 tool_schema_policy=str(agent_context.tool_schema_policy),
                 max_prefix_messages=int(agent_context.max_prefix_messages),
             )
+            provider = getattr(self.teacher_rollout_manager, "continuation_provider", None)
+            if getattr(provider, "requires_non_whitespace_prefill", False):
+                prefix_contexts = [
+                    context for context in prefix_contexts if not context.partial_assistant_text[-1:].isspace()
+                ]
+                chunks = [context.chunk for context in prefix_contexts]
+        student_priors = [
+            math.exp(
+                sum(student_log_probs[chunk["start_token"] : chunk["end_token"]])
+                / (chunk["end_token"] - chunk["start_token"])
+            )
+            for chunk in chunks
+        ]
+        if chunks:
+            teacher_config = self.omniopd_config.teacher_rollout
             teacher_texts_by_chunk, teacher_metrics = await self.teacher_rollout_manager.generate_rollouts_for_prefixes(
                 raw_prompt=raw_prompt,
                 response_ids=response_ids,
@@ -209,6 +218,7 @@ class OmniOPDRolloutBuilder:
             "omniopd_token_entropies": token_entropies,
             "omniopd_teacher_metrics": teacher_metrics,
             "omniopd_verifier_metrics": verifier_metrics,
+            "unsupported_prefill_count": selected_count - len(chunks),
             "audited_chunk_count": len(chunks),
             "chunk_budget_insufficient": len(chunks) < chunking_config.max_chunks,
         }

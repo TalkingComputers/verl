@@ -13,14 +13,19 @@
 # limitations under the License.
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Optional
 
 from transformers import PreTrainedTokenizerBase
 
 from verl.experimental.omniopd.chunking import OmniOPDChunk
-from verl.experimental.omniopd.teacher_metrics import OmniOPDTeacherMetrics, validate_teacher_continuation_batch
-from verl.experimental.omniopd.teacher_prefix import Message, build_teacher_prefix_contexts
+from verl.experimental.omniopd.teacher_metrics import (
+    OmniOPDTeacherMetrics,
+    merge_teacher_metrics,
+    validate_teacher_continuation_batch,
+)
+from verl.experimental.omniopd.teacher_prefix import Message, OmniOPDTeacherPrefixContext, build_teacher_prefix_contexts
 from verl.experimental.omniopd.teacher_provider import (
     DefaultVerlTeacherContinuationProvider,
     OmniOPDTeacherContinuationProvider,
@@ -28,6 +33,35 @@ from verl.experimental.omniopd.teacher_provider import (
     TeacherClientRouter,
     make_teacher_rollout_sampling_params,
 )
+
+
+def visible_teacher_media(media: dict[str, object], context: OmniOPDTeacherPrefixContext) -> dict[str, object] | None:
+    if context.message_snapshot is None:
+        return media
+    if len(context.messages) - int(bool(context.partial_assistant_text)) != len(context.message_snapshot):
+        raise ValueError("increase max_prefix_messages to preserve multimodal turn boundaries")
+    counts = {"image": 0, "video": 0, "audio": 0}
+    for message in context.message_snapshot:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, Mapping):
+                kind = block.get("type")
+                if isinstance(kind, str) and kind in counts:
+                    counts[kind] += 1
+    visible: dict[str, object] = {}
+    for kind, count in counts.items():
+        if not count:
+            continue
+        key = kind if kind in media else f"{kind}s"
+        items = media.get(key)
+        if not isinstance(items, list) or len(items) < count:
+            raise ValueError(f"missing {kind} data for multimodal teacher prefix")
+        visible[key] = items[:count]
+    if counts["video"] and "mm_processor_output" in media:
+        visible["mm_processor_output"] = media["mm_processor_output"]
+    return visible or None
 
 
 class OmniOPDTeacherRolloutManager:
@@ -79,7 +113,7 @@ class OmniOPDTeacherRolloutManager:
         multi_modal_data: Optional[dict[str, Any]] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
         routing_key: Optional[str] = None,
-        prefix_contexts: Optional[Sequence[object]] = None,
+        prefix_contexts: Optional[Sequence[OmniOPDTeacherPrefixContext]] = None,
     ) -> tuple[list[list[str]], OmniOPDTeacherMetrics]:
         if rollout_count <= 0:
             raise ValueError("rollout_count must be greater than 0")
@@ -124,5 +158,19 @@ class OmniOPDTeacherRolloutManager:
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=mm_processor_kwargs,
         )
+        if multi_modal_data and any(context.message_snapshot is not None for context in prefix_contexts):
+            texts: list[list[str]] = []
+            metrics: list[OmniOPDTeacherMetrics] = []
+            for context in prefix_contexts:
+                turn_request = replace(
+                    request,
+                    prefix_contexts=(context,),
+                    multi_modal_data=visible_teacher_media(multi_modal_data, context),
+                )
+                batch = await self.continuation_provider.generate_batch(turn_request)
+                turn_texts, turn_metrics = validate_teacher_continuation_batch(turn_request, batch)
+                texts.extend(turn_texts)
+                metrics.append(turn_metrics)
+            return texts, merge_teacher_metrics(metrics)
         batch = await self.continuation_provider.generate_batch(request)
         return validate_teacher_continuation_batch(request, batch)

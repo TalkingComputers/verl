@@ -155,6 +155,40 @@ async def test_tq_postprocess_gates_streaming_reward(
     assert ("omniopd_response_role_mask" in fields.keys()) is not validate
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("capture", "validate"), [(True, False), (False, False), (True, True)])
+async def test_teacher_media_round_trip_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch, capture: bool, validate: bool
+) -> None:
+    from verl.experimental.omniopd.tq_payload import OmniOPDMetadata
+
+    worker, recorder, writes = make_tq_postprocess_worker(monkeypatch, need_score=False)
+    worker.capture_omniopd_multimodal_context = capture
+    output = make_output()
+    output.multi_modal_data = {"images": ["photo"], "videos": ["frames"], "audios": ["sound"]}
+    output.mm_processor_kwargs = {"sampling_rate": 16000}
+    output.mm_processor_output = [{"format": "processor_output"}]
+    await worker._agent_loop_postprocess(
+        output,
+        validate,
+        uid="media",
+        session_id=0,
+        global_steps=0,
+        agent_name="single_turn_agent",
+        raw_prompt=[{"role": "user", "content": [{"type": "image"}]}],
+        data_source="vision",
+        extra_info={},
+    )
+    assert recorder.calls == int(validate)
+    fields = writes[0]["fields"]
+    if not capture or validate:
+        assert "multi_modal_data" not in fields.keys()
+        return
+    row = OmniOPDMetadata.from_tq_row(fields, 0, None, ("data_source", "raw_prompt"))
+    assert row.multi_modal_data == {**output.multi_modal_data, "mm_processor_output": output.mm_processor_output}
+    assert row.mm_processor_kwargs == output.mm_processor_kwargs
+
+
 def test_worker_init_derives_streaming_reward_attribute():
     """The attribute the postprocess gates on must come from the shared predicate."""
     worker = object.__new__(AgentLoopWorker)

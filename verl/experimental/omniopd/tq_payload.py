@@ -470,6 +470,9 @@ def add_omniopd_runtime_metrics(
     metrics["omniopd/chunks_per_sample_mean"] = float(np.mean(chunk_counts))
     metrics["omniopd/chunks_per_sample_max"] = int(max(chunk_counts))
     metrics["omniopd/chunk_budget_insufficient_count"] = insufficient_count
+    metrics["omniopd/unsupported_prefill_count"] = sum(
+        int(diagnostic.get("unsupported_prefill_count", 0)) for diagnostic in active_diagnostics
+    )
     metrics["omniopd/empty_response_count"] = sum(
         1 for diagnostic in active_diagnostics if diagnostic.get("empty_response", False)
     )

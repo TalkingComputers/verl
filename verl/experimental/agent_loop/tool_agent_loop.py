@@ -56,6 +56,8 @@ def serialize_omniopd_value(value: Any) -> Any:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json", exclude_none=True)
     if isinstance(value, Mapping):
+        if value.get("type") in ("image", "video", "audio"):
+            return {"type": value["type"]}
         return {str(key): serialize_omniopd_value(item) for key, item in value.items()}
     if isinstance(value, list | tuple):
         return [serialize_omniopd_value(item) for item in value]

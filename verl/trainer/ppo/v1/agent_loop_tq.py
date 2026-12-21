@@ -248,8 +248,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
             field.update(kwargs)
-            # do not store raw image/video
-            field.pop("multi_modal_data", None)
+            if not validate and getattr(self, "capture_omniopd_multimodal_context", False):
+                media = dict(output.multi_modal_data or {})
+                if output.mm_processor_output and media.get("videos"):
+                    media["mm_processor_output"] = output.mm_processor_output
+                field["multi_modal_data"] = media or None
+                field["mm_processor_kwargs"] = output.mm_processor_kwargs
+            else:
+                field.pop("multi_modal_data", None)
             # TODO: uniform response_mask and loss_mask
             field["loss_mask"] = field["response_mask"]
             field["input_ids"] = input_ids

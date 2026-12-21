@@ -40,6 +40,7 @@ class ScaleStudentTokenizer:
 class ScaleTeacherProcessingClass:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
+        self.encoded_lengths: list[int] = []
 
     def apply_chat_template(
         self,
@@ -48,7 +49,7 @@ class ScaleTeacherProcessingClass:
         add_generation_prompt: bool = False,
         continue_final_message: bool = False,
         **kwargs: object,
-    ) -> list[int]:
+    ) -> list[int] | str:
         assert all(isinstance(message, dict) for message in messages)
         self.calls.append(
             {
@@ -62,7 +63,12 @@ class ScaleTeacherProcessingClass:
         rendered = "|".join(f"{message['role']}:{message['content']}" for message in messages)
         if add_generation_prompt:
             rendered = f"{rendered}|assistant:"
-        return [ord(character) for character in rendered]
+        return self.encode(rendered, add_special_tokens=False) if tokenize else rendered
+
+    def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+        assert not add_special_tokens
+        self.encoded_lengths.append(len(text))
+        return [ord(character) for character in text]
 
     def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
         return "".join(chr(token_id) for token_id in token_ids)
@@ -208,6 +214,9 @@ def test_default_teacher_provider_handles_paper_scale_continuations_and_long_pre
         assert chat_template_calls_after_first_batch == MAX_CHUNKS
         assert len(processing_class.calls) == chat_template_calls_after_first_batch
         assert all(call["messages_are_dicts"] for call in processing_class.calls)
+        assert all(call["message_count"] == len(raw_prompt) for call in processing_class.calls)
+        prompt_length = len("system:|user:|assistant:") + 128 + PROMPT_TEXT_LENGTH
+        assert processing_class.encoded_lengths == [prompt_length + chunk["start_token"] for chunk in chunks]
         assert len(teacher_client.calls) == 2 * MAX_CHUNKS * ROLLOUTS_PER_CHUNK
         assert len({call["request_id"] for call in teacher_client.calls}) == len(teacher_client.calls)
         assert teacher_client.max_active_count <= ROUTE_CONCURRENCY

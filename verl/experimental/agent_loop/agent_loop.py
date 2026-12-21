@@ -607,10 +607,12 @@ class AgentLoopWorker:
         # Online policy distillation
         self.use_agent_loop_teacher_logprobs = need_agent_loop_teacher_logprobs(config.distillation)
         self.capture_omniopd_prefix_context = False
+        self.capture_omniopd_multimodal_context = False
         self.need_streaming_reward_score = need_streaming_reward_score(config)
         if need_omniopd_rollout_verification(config):
             agent_context = config.distillation.omniopd.agent_context
             self.capture_omniopd_prefix_context = str(agent_context.mode) == "message_spans"
+            self.capture_omniopd_multimodal_context = bool(agent_context.include_multimodal_context)
         if self.use_agent_loop_teacher_logprobs:
             from verl.experimental.teacher_loop.teacher_manager import AsyncTeacherLLMServerManager
 

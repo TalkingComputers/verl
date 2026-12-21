@@ -944,19 +944,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             raise ValueError("omniopd fingerprint requires a loaded policy module")
         megatron = chunked or getattr(getattr(worker, "engine_config", None), "strategy", None) == "megatron"
         local_hasher = hashlib.sha256()
-        for index, chunk in enumerate(chunks):
-            if len(chunks) > 1:
-                local_hasher.update(f"chunk:{index}\0".encode())
-            for name, parameter in sorted(chunk.named_parameters(), key=lambda item: item[0]):
-                if megatron:
-                    while name.startswith("module."):
-                        name = name.removeprefix("module.")
-                tensor = parameter.detach().cpu().contiguous()
-                local_hasher.update(name.encode("utf-8"))
-                local_hasher.update(str(tensor.dtype).encode("utf-8"))
-                local_hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
-                local_hasher.update(memoryview(tensor.view(-1).view(torch.uint8).numpy()))
-                del tensor
+        reload_parameters = megatron and worker.engine.is_param_offload_enabled
+        with worker.engine.eval_mode() if reload_parameters else nullcontext():
+            for index, chunk in enumerate(chunks):
+                if len(chunks) > 1:
+                    local_hasher.update(f"chunk:{index}\0".encode())
+                for name, parameter in sorted(chunk.named_parameters(), key=lambda item: item[0]):
+                    if megatron:
+                        while name.startswith("module."):
+                            name = name.removeprefix("module.")
+                    tensor = parameter.detach().cpu().contiguous()
+                    local_hasher.update(name.encode("utf-8"))
+                    local_hasher.update(str(tensor.dtype).encode("utf-8"))
+                    local_hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
+                    local_hasher.update(memoryview(tensor.view(-1).view(torch.uint8).numpy()))
+                    del tensor
         local_digest = local_hasher.hexdigest()
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             gathered_digests = [None for _ in range(torch.distributed.get_world_size())]

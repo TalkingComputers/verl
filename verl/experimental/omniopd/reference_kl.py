@@ -287,6 +287,7 @@ class OmniOPDReferenceKLLoss:
                 tu.assign_non_tensor(
                     reference_data,
                     compute_loss=True,
+                    disable_auto_offload=False,
                     distillation_logits_mode="reference_kl",
                     use_remove_padding=self.reference_worker.model_config.get("use_remove_padding", True),
                     use_dynamic_bsz=False,

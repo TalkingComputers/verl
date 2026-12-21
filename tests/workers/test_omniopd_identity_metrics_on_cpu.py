@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
@@ -41,8 +43,8 @@ def test_omniopd_identity_kl_uses_sampled_logprob_ratio() -> None:
 def worker() -> Mock:
     return Mock(
         spec=ActorRolloutRefWorker,
-        actor=Mock(),
-        ref=Mock(),
+        actor=Mock(engine=Mock(is_param_offload_enabled=False)),
+        ref=Mock(engine=Mock(is_param_offload_enabled=False)),
         enable_routing_replay=False,
         profiler=None,
         distillation_config=DistillationConfig(),
@@ -165,6 +167,33 @@ def test_policy_fingerprint_preserves_single_module_resume_digest(worker: Mock) 
     local_digest = hashlib.sha256(b"module.weighttorch.float32(1, 2)" + bytes(8)).hexdigest()
     expected = hashlib.sha256(f"0{local_digest}".encode()).hexdigest()
     assert ActorRolloutRefWorker.compute_omniopd_policy_fingerprint(worker, "reference") == expected
+
+
+@pytest.mark.parametrize("policy", ["actor", "reference"])
+def test_megatron_fingerprint_materializes_offloaded_chunks(worker: Mock, policy: str) -> None:
+    engine = (worker.actor if policy == "actor" else worker.ref).engine
+    chunk = torch.nn.Linear(2, 1, bias=False)
+    engine.module = [chunk]
+    fingerprint = ActorRolloutRefWorker.compute_omniopd_policy_fingerprint
+    expected = fingerprint(worker, policy)
+    engine.eval_mode.assert_not_called()
+    resident = chunk.weight
+    offloaded = torch.nn.Parameter(torch.empty_like(resident, device="meta"))
+    chunk.weight = offloaded
+
+    @contextmanager
+    def materialize() -> Iterator[None]:
+        chunk.weight = resident
+        try:
+            yield
+        finally:
+            chunk.weight = offloaded
+
+    engine.is_param_offload_enabled = True
+    engine.eval_mode.side_effect = materialize
+    assert fingerprint(worker, policy) == expected
+    engine.eval_mode.assert_called_once_with()
+    assert chunk.weight is offloaded
 
 
 def test_megatron_fingerprint_tracks_all_chunks_and_ignores_wrapper_depth(worker: Mock) -> None:

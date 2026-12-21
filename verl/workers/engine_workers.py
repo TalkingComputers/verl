@@ -722,12 +722,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 )
                 loss_settings = distillation_config.distillation_loss.loss_settings
                 if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+                    if self.ref is None:
+                        raise ValueError("omniopd_chunk requires ActorRolloutRefWorker with a colocated reference")
                     ensure_omniopd_reference_kl_strategy_supported(
                         actor_config.strategy,
                         allow_megatron=distillation_config.omniopd.reference_kl.enable_megatron,
+                        actor_pipeline_size=getattr(actor_config.engine, "pipeline_model_parallel_size", 1),
+                        reference_pipeline_size=getattr(self.ref.engine_config, "pipeline_model_parallel_size", 1),
                     )
-                    if self.ref is None:
-                        raise ValueError("omniopd_chunk requires ActorRolloutRefWorker with a colocated reference")
                     self.loss_fn = OmniOPDReferenceKLLoss(
                         actor_loss_fn=self.loss_fn,
                         reference_worker=self.ref,
@@ -899,6 +901,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     ref_tokens = no_padding_2_padding(ref_log_probs, data)[response_mask]
                     for index, values in enumerate((valid_kl, (actor_tokens - ref_tokens).abs())):
                         maxima[index] = values.masked_fill(~values.isfinite(), torch.inf).max()
+                else:
+                    maxima.fill_(torch.inf)
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             maxima = maxima.to(get_device_name())
             torch.distributed.all_reduce(maxima, op=torch.distributed.ReduceOp.MAX)

@@ -918,6 +918,16 @@ def test_omniopd_unqualified_backends_fail_before_rollout_work():
     validate_omniopd(megatron_config)
 
 
+@pytest.mark.parametrize(("actor_pp", "ref_pp"), [(2, 1), (1, 2), (2, 2)])
+def test_reject_pipeline_parallel_reference_calls(actor_pp: int, ref_pp: int) -> None:
+    config = make_omniopd_trainer_config(strategy="megatron")
+    config.distillation.omniopd.reference_kl.enable_megatron = True
+    config.actor_rollout_ref.actor.megatron = {"pipeline_model_parallel_size": actor_pp}
+    config.actor_rollout_ref.ref = {"megatron": {"pipeline_model_parallel_size": ref_pp}}
+    with pytest.raises(ValueError, match="pipeline_model_parallel_size=1"):
+        validate_omniopd(config)
+
+
 def test_omniopd_fused_kernels_fails_before_rollout_work():
     with pytest.raises(ValueError, match="use_fused_kernels=False"):
         validate_omniopd(make_omniopd_trainer_config(use_fused_kernels=True))

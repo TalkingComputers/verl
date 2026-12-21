@@ -45,10 +45,18 @@ def get_distillation_logits_mode(
 def ensure_omniopd_reference_kl_strategy_supported(
     strategy: str | None,
     allow_megatron: bool = False,
+    *,
+    actor_pipeline_size: int = 1,
+    reference_pipeline_size: int = 1,
 ) -> None:
     supported_strategies = {"fsdp"}
     if allow_megatron:
         supported_strategies.add("megatron")
+        if strategy == "megatron" and (actor_pipeline_size != 1 or reference_pipeline_size != 1):
+            raise ValueError(
+                "OmniOPD requires Megatron pipeline_model_parallel_size=1 for both actor and reference; "
+                "only the final pipeline stage runs the nested reference forward"
+            )
     if strategy not in supported_strategies:
         supported = ", ".join(sorted(supported_strategies))
         raise ValueError(

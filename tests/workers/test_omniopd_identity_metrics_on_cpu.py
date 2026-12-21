@@ -139,6 +139,12 @@ def test_identity_missing_or_empty_evidence_fails(
     worker.ref.infer_batch.return_value = None if missing_reference else output("log_probs", -0.5, -0.5)
     if not missing_reference:
         batch["response_mask"].zero_()
+
+    def reduce_with_healthy_peer(values: torch.Tensor, op: dist.ReduceOp) -> None:
+        assert op == dist.ReduceOp.MAX
+        values.copy_(torch.maximum(values, torch.zeros_like(values)))
+
+    collective.side_effect = reduce_with_healthy_peer
     result = ActorRolloutRefWorker.compute_omniopd_reference_identity_metrics(worker, batch)
     collective.assert_called_once()
     assert result is not None

@@ -32,6 +32,7 @@ from verl.experimental.omniopd.teacher_metrics import (
     merge_teacher_metrics,
 )
 from verl.experimental.omniopd.teacher_prefix import Message
+from verl.experimental.omniopd.teacher_provider import gather_teacher_tasks
 from verl.experimental.omniopd.verification import OmniOPDVerifierMetrics, empty_verifier_metrics
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
@@ -226,6 +227,7 @@ async def build_omniopd_tensors_for_batch(
     results: list[dict[str, object] | None] = [None] * batch_size
     non_padding_indices: list[int] = []
     empty_response_indices: set[int] = set()
+    batch_failed = asyncio.Event()
     coroutines = []
     for row_index, tag in enumerate(batch_tags):
         if tag.get("is_padding", False):
@@ -268,10 +270,12 @@ async def build_omniopd_tensors_for_batch(
                 response_role_mask=metadata.response_role_mask,
                 multi_modal_data=metadata.multi_modal_data,
                 mm_processor_kwargs=metadata.mm_processor_kwargs,
+                batch_failed=batch_failed,
             )
         )
 
-    gathered_results = await asyncio.gather(*coroutines) if coroutines else []
+    tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
+    gathered_results = await gather_teacher_tasks(tasks, batch_failed)
     if hasattr(builder, "omniopd_config"):
         max_chunks = int(builder.omniopd_config.chunking.max_chunks)
     else:
@@ -442,6 +446,9 @@ def add_omniopd_runtime_metrics(
     metrics["omniopd/chunks_per_sample_mean"] = float(np.mean(chunk_counts))
     metrics["omniopd/chunks_per_sample_max"] = int(max(chunk_counts))
     metrics["omniopd/chunk_budget_insufficient_count"] = insufficient_count
+    metrics["omniopd/unsupported_prefill_count"] = sum(
+        int(diagnostic.get("unsupported_prefill_count", 0)) for diagnostic in active_diagnostics
+    )
     metrics["omniopd/empty_response_count"] = sum(
         1 for diagnostic in active_diagnostics if diagnostic.get("empty_response", False)
     )

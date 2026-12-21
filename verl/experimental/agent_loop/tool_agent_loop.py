@@ -283,10 +283,21 @@ class ToolAgentLoop(AgentLoopBase):
             last_span = agent_data.omniopd_assistant_turn_spans[-1]
             last_span["end_token"] = min(last_span["end_token"], start_token)
         del agent_data.omniopd_response_role_mask[start_token:]
-        serialized_messages = copy.deepcopy(tool_messages)
-        agent_data.omniopd_tool_result_messages.append(serialized_messages)
         if agent_data.omniopd_include_tool_results:
+            agent_data.omniopd_tool_result_messages.append(copy.deepcopy(tool_messages))
             agent_data.omniopd_transcript_messages.extend(copy.deepcopy(tool_messages))
+        else:
+            agent_data.omniopd_tool_result_messages.append([])
+            for message in tool_messages:
+                content = message.get("content")
+                if isinstance(content, list):
+                    placeholders = [
+                        {"type": block["type"]}
+                        for block in content
+                        if isinstance(block, Mapping) and block.get("type") in ("image", "video", "audio")
+                    ]
+                    if placeholders:
+                        agent_data.omniopd_transcript_messages.append({"role": "tool", "content": placeholders})
         self.set_omniopd_response_roles(agent_data, start_token, end_token, "tool_response")
 
     def set_omniopd_response_roles(
@@ -313,6 +324,8 @@ class ToolAgentLoop(AgentLoopBase):
     def finalize_omniopd_capture(self, agent_data: AgentData) -> None:
         if not agent_data.omniopd_capture_enabled:
             return
+        from verl.experimental.omniopd.teacher_prefix import to_chat_template_dict
+
         response_length = min(len(agent_data.response_mask), self.response_length)
         covered_tokens = len(agent_data.omniopd_response_role_mask)
         if covered_tokens < response_length:
@@ -334,14 +347,17 @@ class ToolAgentLoop(AgentLoopBase):
             if start_token >= response_length or end_token <= start_token:
                 continue
             spans.append({**span, "start_token": start_token, "end_token": end_token})
-            snapshots.append(snapshot)
-            assistant_messages.append(assistant_message)
+            snapshots.append([to_chat_template_dict(message) for message in snapshot])
+            assistant_messages.append(to_chat_template_dict(assistant_message))
+        tool_results = [
+            [to_chat_template_dict(message) for message in group] for group in agent_data.omniopd_tool_result_messages
+        ]
         agent_data.extra_fields.update(
             {
                 "omniopd_assistant_turn_spans": serialize_omniopd_value(spans),
                 "omniopd_message_snapshots": serialize_omniopd_value(snapshots),
                 "omniopd_assistant_messages": serialize_omniopd_value(assistant_messages),
-                "omniopd_tool_result_messages": serialize_omniopd_value(agent_data.omniopd_tool_result_messages),
+                "omniopd_tool_result_messages": serialize_omniopd_value(tool_results),
                 "omniopd_active_tool_schemas": serialize_omniopd_value(agent_data.omniopd_active_tool_schemas),
                 "omniopd_all_tool_schemas": serialize_omniopd_value(agent_data.omniopd_all_tool_schemas),
                 "omniopd_response_role_mask": list(agent_data.omniopd_response_role_mask[:response_length]),

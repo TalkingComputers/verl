@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 from omegaconf import OmegaConf
 
@@ -190,7 +192,10 @@ async def test_rollout_builder_rejects_multi_turn_agent_missing_spans_with_conti
 
 
 @pytest.mark.asyncio
-async def test_rollout_builder_accepts_tool_agent_with_message_spans(monkeypatch):
+@pytest.mark.parametrize("include_results", [True, False])
+async def test_rollout_builder_accepts_tool_agent_with_message_spans(
+    monkeypatch: pytest.MonkeyPatch, include_results: bool
+) -> None:
     verifier_inputs = []
 
     async def verifier(scoring_input, verifier_kwargs):
@@ -208,6 +213,7 @@ async def test_rollout_builder_accepts_tool_agent_with_message_spans(monkeypatch
                 "audit_token_roles": ["assistant_text"],
                 "include_multimodal_context": False,
                 "tool_schema_policy": "active",
+                "include_tool_results": include_results,
             }
         ),
         FakeTokenizer(),
@@ -240,6 +246,7 @@ async def test_rollout_builder_accepts_tool_agent_with_message_spans(monkeypatch
     assert verifier_inputs[0]["chunk_role"] == "assistant_text"
     assert teacher_manager.calls[0]["agent_name"] == "tool_agent"
     assert teacher_manager.calls[0]["prefix_contexts"][0].assistant_turn_index == 0
+    assert teacher_manager.calls[0]["prefix_contexts"][0].include_tool_results is include_results
 
 
 @pytest.mark.asyncio
@@ -266,6 +273,35 @@ async def test_tool_only_row_keeps_reference_anchor_without_teacher_calls(monkey
     assert teacher.calls == []
     assert result["tensors"]["omniopd_audited_mask"].tolist() == [False, False]
     assert result["tensors"]["omniopd_chunk_ids"].tolist() == [-1, -1]
+
+
+@pytest.mark.asyncio
+async def test_unsupported_prefill_keeps_original_chunk_under_kl(monkeypatch: pytest.MonkeyPatch) -> None:
+    class WhitespaceTokenizer(FakeTokenizer):
+        def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+            return "".join(chr(token) for token in token_ids)
+
+    monkeypatch.setattr(rollout, "load_omniopd_verifier", lambda path, name: pytest.fail)
+    teacher = FakeTeacherRolloutManager()
+    monkeypatch.setattr(
+        teacher, "continuation_provider", SimpleNamespace(requires_non_whitespace_prefill=True), raising=False
+    )
+    builder = rollout.OmniOPDRolloutBuilder(make_config(), WhitespaceTokenizer(), teacher)
+    result = await builder.build_sample(
+        data_source="math",
+        raw_prompt=[{"role": "user", "content": "solve"}],
+        extra_info={},
+        agent_name="single_turn_agent",
+        teacher_routing_key=None,
+        prompt_ids=[10],
+        response_ids=[32, 65, 66],
+        response_mask=[1, 1, 1],
+        student_log_probs=[-0.1, -0.2, -0.3],
+        token_entropies=[0.1, 0.2, 0.9],
+    )
+    assert teacher.calls == []
+    assert result["diagnostics"]["unsupported_prefill_count"] == 1
+    assert not result["tensors"]["omniopd_audited_mask"].any()
 
 
 def test_build_audit_mask_truncates_full_length_role_mask_to_trimmed_response():

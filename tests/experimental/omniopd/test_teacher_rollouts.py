@@ -13,16 +13,22 @@
 # limitations under the License.
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypedDict
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from tokenizers import Tokenizer, decoders, models, processors
+from transformers import PreTrainedTokenizerFast
 
 from verl.experimental.omniopd.chunking import OmniOPDChunk
 from verl.experimental.omniopd.teacher_metrics import validate_teacher_continuation_batch
 from verl.experimental.omniopd.teacher_prefix import (
     Message,
     OmniOPDTeacherPrefixCache,
+    OmniOPDTeacherPrefixContext,
     OmniOPDTeacherRuntime,
     build_teacher_prefix_cache_key,
     build_teacher_prefix_contexts,
@@ -39,8 +45,10 @@ from verl.experimental.omniopd.teacher_provider import (
     load_teacher_continuation_provider,
     make_teacher_rollout_sampling_params,
 )
-from verl.experimental.omniopd.teacher_rollout import OmniOPDTeacherRolloutManager
+from verl.experimental.omniopd.teacher_rollout import OmniOPDTeacherRolloutManager, visible_teacher_media
+from verl.experimental.teacher_loop.teacher_model import MultiTeacherModelManager
 from verl.workers.rollout.replica import TokenOutput
+from verl.workers.rollout.sglang.utils.sglang_utils import build_sglang_image_payload
 
 
 class StudentTokenizer:
@@ -48,9 +56,24 @@ class StudentTokenizer:
         return "".join(chr(token_id) for token_id in token_ids)
 
 
+class TeacherTokenizer(StudentTokenizer):
+    def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+        assert not add_special_tokens
+        return [ord(character) for character in text]
+
+
+class TemplateCall(TypedDict):
+    messages: list[dict[str, object]]
+    tokenize: bool
+    add_generation_prompt: bool
+    continue_final_message: bool
+    kwargs: dict[str, object]
+
+
 class TeacherProcessingClass:
     def __init__(self) -> None:
-        self.calls: list[dict[str, object]] = []
+        self.calls: list[TemplateCall] = []
+        self.tokenizer = TeacherTokenizer()
 
     def apply_chat_template(
         self,
@@ -59,7 +82,7 @@ class TeacherProcessingClass:
         add_generation_prompt: bool = False,
         continue_final_message: bool = False,
         **kwargs: object,
-    ) -> list[int]:
+    ) -> list[int] | str:
         assert all(isinstance(message, dict) for message in messages)
         self.calls.append(
             {
@@ -75,31 +98,44 @@ class TeacherProcessingClass:
         rendered_messages = "|".join(f"{message['role']}:{message['content']}" for message in messages)
         if add_generation_prompt:
             rendered_messages = f"{rendered_messages}|assistant:"
-        return [ord(character) for character in rendered_messages]
+        return self.tokenizer.encode(rendered_messages, add_special_tokens=False) if tokenize else rendered_messages
 
     def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
-        return "".join(chr(token_id) for token_id in token_ids)
+        return self.tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
 
 
 class TrailingWhitespaceTeacherProcessingClass(TeacherProcessingClass):
-    def apply_chat_template(
-        self,
-        messages: list[dict[str, object]],
-        tokenize: bool,
-        add_generation_prompt: bool = False,
-        continue_final_message: bool = False,
-        **kwargs: object,
-    ) -> list[int]:
-        rendered = super().apply_chat_template(
-            messages=messages,
-            tokenize=tokenize,
-            add_generation_prompt=add_generation_prompt,
-            continue_final_message=continue_final_message,
-            **kwargs,
-        )
-        if continue_final_message:
-            return [*rendered, ord(" "), ord("\n")]
-        return rendered
+    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+        return super().decode(token_ids, skip_special_tokens=skip_special_tokens) + " \n"
+
+
+@pytest.fixture
+def qwen_tokenizer() -> PreTrainedTokenizerFast:
+    vocab = {chr(index): index for index in range(128)}
+    vocab.update({"\n\n": 128, "<bos>": 129, "<eos>": 130})
+    backend = Tokenizer(models.BPE(vocab, [("\n", "\n")]))
+    backend.decoder = decoders.Fuse()
+    backend.post_processor = processors.TemplateProcessing(
+        single="<bos> $A <eos>", special_tokens=[("<bos>", 129), ("<eos>", 130)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="<bos>", eos_token="<eos>", clean_up_tokenization_spaces=False
+    )
+    tokenizer.chat_template = (
+        "{{ bos_token }}"
+        "{% for message in messages %}"
+        "{{ '<|im_start|>' + message.role + '\\n' }}"
+        "{% if message.role == 'assistant' and loop.last and '</think>' not in message.content %}"
+        "{{ '<think>\\n\\n</think>\\n\\n' }}"
+        "{% endif %}"
+        "{{ message.content + '<|im_end|>\\n' }}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}"
+        "{{ '<|im_start|>assistant\\n' }}"
+        "{% if enable_thinking is false %}{{ '<think>\\n\\n</think>\\n\\n' }}{% endif %}"
+        "{% endif %}"
+    )
+    return tokenizer
 
 
 class TeacherClient:
@@ -205,6 +241,7 @@ def make_model_config(model_path: str = "teacher", max_model_len: int | None = 6
     return SimpleNamespace(
         model_path=model_path,
         inference=SimpleNamespace(
+            name="vllm",
             max_model_len=max_model_len,
             server=SimpleNamespace(max_connections=max_connections),
         ),
@@ -261,6 +298,77 @@ def make_request(
         multi_modal_data=None,
         mm_processor_kwargs=None,
     )
+
+
+def test_multimodal_prefix_preserves_placeholders_without_future_tool_images() -> None:
+    prompt = Message(role="user", content=[{"type": "image", "image": object()}])
+    tool = {"role": "tool", "content": [{"type": "image", "image": object()}]}
+    contexts = build_teacher_prefix_contexts(
+        raw_prompt=[prompt],
+        response_ids=[65, 66, 67],
+        chunks=[make_chunk(0, 0), make_chunk(1, 2)],
+        student_tokenizer=StudentTokenizer(),
+        agent_name="tool_agent",
+        assistant_turn_spans=[{"start_token": 0, "end_token": 1}, {"start_token": 2, "end_token": 3}],
+        message_snapshots=[[prompt], [prompt, {"role": "assistant", "content": "A"}, tool]],
+        assistant_messages=[{"role": "assistant", "content": "A"}, {"role": "assistant", "content": "C"}],
+        response_role_mask=["assistant_text", "tool_response", "assistant_text"],
+        tool_result_messages=[[tool]],
+    )
+    media: dict[str, object] = {"images": ["initial", "from_tool"]}
+    assert visible_teacher_media(media, contexts[0]) == {"images": ["initial"]}
+    assert visible_teacher_media(media, contexts[1]) == media
+    assert contexts[0].messages[0]["content"] == [{"type": "image"}]
+    assert build_teacher_prefix_cache_key(make_runtime(), contexts[1], 3)
+    with pytest.raises(ValueError, match="missing image"):
+        visible_teacher_media({"images": ["initial"]}, contexts[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spans", [True, False])
+async def test_omitted_tool_media_preserves_later_user_indices(spans: bool) -> None:
+    history = [
+        Message(role="user", content=[{"type": "audio"}]),
+        Message(role="tool", content=[{"type": "image"}, {"type": "audio"}, {"type": "video"}]),
+        Message(role="user", content=[{"type": "image"}, {"type": "audio"}]),
+    ]
+    provider = Mock()
+    provider.generate_batch = AsyncMock(
+        return_value={"texts": [["ok"]], "generated_token_count": 1, "max_tokens_enforced": True}
+    )
+    manager = OmniOPDTeacherRolloutManager(None, provider, 5.0, 1, 0.0)
+    await manager.generate_rollouts_for_prefixes(
+        raw_prompt=history,
+        response_ids=[65],
+        chunks=[make_chunk(0, 0)],
+        student_tokenizer=StudentTokenizer(),
+        agent_name="tool_agent" if spans else "single_turn_agent",
+        rollout_count=1,
+        max_tokens=3,
+        temperature=1.0,
+        top_p=1.0,
+        ignore_eos=False,
+        require_exact_length=False,
+        assistant_turn_spans=[{"start_token": 0, "end_token": 1}] if spans else None,
+        message_snapshots=[history] if spans else None,
+        assistant_messages=[{"role": "assistant", "content": "A"}],
+        tool_result_messages=[],
+        response_role_mask=["assistant_text"],
+        include_tool_results=False,
+        multi_modal_data={
+            "images": ["tool image", "user image"],
+            "audio": ["first", "tool audio", "last"],
+            "videos": ["tool video"],
+        },
+    )
+    sent = provider.generate_batch.await_args.args[0]
+    assert sent.multi_modal_data == {"images": ["user image"], "audio": ["first", "last"]}
+    context = sent.prefix_contexts[0]
+    assert [message.role for message in context.raw_prompt] == ["user", "user"]
+    assert [message["role"] for message in context.messages] == ["user", "user"]
+    assert context.tool_result_messages == ()
+    with pytest.raises(ValueError, match="missing image"):
+        visible_teacher_media({"audio": ["first", "tool", "last"], "images": ["tool only"]}, context)
 
 
 def test_teacher_client_router_matches_distillation_routing_semantics() -> None:
@@ -365,21 +473,25 @@ def test_prefix_contexts_replay_snapshot_tool_call_without_id() -> None:
         {
             "role": "assistant",
             "content": "",
+            "reasoning_content": "Use the calculator.",
             "tool_calls": [{"type": "function", "function": {"name": "calculator", "arguments": "48 + 24"}}],
         },
-        {"role": "tool", "content": "72", "tool_call_id": None},
+        {"role": "tool", "content": "72", "name": "calculator", "tool_call_id": None},
     ]
+    schemas = [{"type": "function", "function": {"name": "calculator", "strict": False, "description": "Compute."}}]
     contexts = build_teacher_prefix_contexts(
         raw_prompt=[Message(role="user", content="question")],
-        response_ids=[65, 66],
-        chunks=[make_chunk(0, 1)],
+        response_ids=[67, 84, 65, 66],
+        chunks=[make_chunk(0, 3)],
         student_tokenizer=StudentTokenizer(),
         agent_name="tool_agent",
-        assistant_turn_spans=[{"start_token": 0, "end_token": 2, "role": "assistant_text"}],
-        message_snapshots=[snapshot_with_tool_call],
-        assistant_messages=[{"role": "assistant", "content": "AB"}],
-        tool_result_messages=[],
-        response_role_mask=["assistant_text", "assistant_text"],
+        assistant_turn_spans=[{"start_token": 0, "end_token": 1}, {"start_token": 2, "end_token": 4}],
+        message_snapshots=[snapshot_with_tool_call[:1], snapshot_with_tool_call],
+        assistant_messages=[snapshot_with_tool_call[1], {"role": "assistant", "content": "AB"}],
+        tool_result_messages=[[snapshot_with_tool_call[2]]],
+        active_tool_schemas=schemas,
+        tool_schema_policy="active",
+        response_role_mask=["assistant_tool_call", "tool_response", "assistant_text", "assistant_text"],
     )
 
     rendered = contexts[0].messages
@@ -387,6 +499,14 @@ def test_prefix_contexts_replay_snapshot_tool_call_without_id() -> None:
     assert "id" not in rendered[1]["tool_calls"][0]
     # None-valued fields (tool_call_id) are dropped rather than forced through a schema.
     assert "tool_call_id" not in rendered[2]
+    processor = TeacherProcessingClass()
+    prefix_ids = render_teacher_prefix_ids(make_runtime(processor), OmniOPDTeacherPrefixCache(1), contexts, 1)
+    assert processor.calls[0]["messages"] == [
+        *snapshot_with_tool_call[:2],
+        {"role": "tool", "content": "72", "name": "calculator"},
+    ]
+    assert processor.calls[0]["kwargs"]["tools"] == schemas
+    assert processor.decode(prefix_ids[0]) == "user:question|assistant:|tool:72|assistant:A"
 
 
 def test_prefix_contexts_replay_message_span_tool_agent_context() -> None:
@@ -454,6 +574,49 @@ def test_prefix_contexts_respect_tool_schema_policy_and_max_prefix_messages() ->
     assert all_tools[0].tool_schemas == ({"type": "function", "function": {"name": "all"}},)
     assert [message["content"] for message in active_tools[0].messages] == ["system", "A"]
     assert [message["role"] for message in active_tools[0].messages] == ["system", "assistant"]
+    for policy in ("active", "all"):
+        missing = dict(common_kwargs)
+        del missing[f"{policy}_tool_schemas"]
+        with pytest.raises(ValueError, match=f"requires captured {policy}_tool_schemas"):
+            build_teacher_prefix_contexts(**missing, tool_schema_policy=policy)
+        missing[f"{policy}_tool_schemas"] = []
+        explicit_empty = build_teacher_prefix_contexts(**missing, tool_schema_policy=policy)
+        assert explicit_empty[0].tool_schemas == ()
+
+
+@pytest.mark.parametrize("policy", ["active", "all"])
+def test_single_turn_schema_selection_distinguishes_absent_empty_and_disabled(policy: str) -> None:
+    def build_context(requested: str, schemas: list[dict[str, object]] | None) -> OmniOPDTeacherPrefixContext:
+        other = [{"type": "function", "function": {"name": "other"}}]
+        return build_teacher_prefix_contexts(
+            raw_prompt=[
+                Message(role="user", content="question"),
+                Message(role="assistant", content="", reasoning_content="Run search."),
+                Message(role="tool", content="result", name="search", tool_call_id="call-1"),
+            ],
+            response_ids=[65, 66],
+            chunks=[make_chunk(0, 1)],
+            student_tokenizer=StudentTokenizer(),
+            agent_name="single_turn_agent",
+            active_tool_schemas=schemas if policy == "active" else other,
+            all_tool_schemas=schemas if policy == "all" else other,
+            tool_schema_policy=requested,
+        )[0]
+
+    with pytest.raises(ValueError, match=f"requires captured {policy}_tool_schemas"):
+        build_context(policy, None)
+    schemas: list[dict[str, object]] = [{"type": "function", "function": {"name": "search"}}]
+    contexts = [build_context("none", None), build_context(policy, []), build_context(policy, schemas)]
+    processor = TeacherProcessingClass()
+    render_teacher_prefix_ids(make_runtime(processor), OmniOPDTeacherPrefixCache(3), contexts, 1)
+    assert [call["kwargs"]["tools"] for call in processor.calls] == [None, [], schemas]
+    assert processor.calls[2]["messages"][1]["reasoning_content"] == "Run search."
+    assert processor.calls[2]["messages"][2] == {
+        "role": "tool",
+        "content": "result",
+        "name": "search",
+        "tool_call_id": "call-1",
+    }
 
 
 def test_prefix_cache_returns_copies_and_evicts_old_entries() -> None:
@@ -497,7 +660,7 @@ def test_prefix_cache_key_rejects_non_json_values() -> None:
         build_teacher_prefix_cache_key(bad_runtime, context, max_new_tokens=3)
 
 
-def test_render_teacher_prefix_ids_uses_generation_prompt_or_continue_final_message_and_cache() -> None:
+def test_render_teacher_prefix_ids_templates_only_history_and_caches_prefixes() -> None:
     processing_class = TeacherProcessingClass()
     runtime = make_runtime(processing_class)
     cache = OmniOPDTeacherPrefixCache(max_entries=4)
@@ -514,12 +677,55 @@ def test_render_teacher_prefix_ids_uses_generation_prompt_or_continue_final_mess
 
     assert first_render == second_render
     assert len(processing_class.calls) == 2
-    assert processing_class.calls[0]["add_generation_prompt"] is True
-    assert processing_class.calls[0]["continue_final_message"] is False
-    assert processing_class.calls[1]["add_generation_prompt"] is False
-    assert processing_class.calls[1]["continue_final_message"] is True
-    assert processing_class.calls[1]["kwargs"]["enable_thinking"] is False
-    assert all(isinstance(message, dict) for call in processing_class.calls for message in call["messages"])
+    assert [call["tokenize"] for call in processing_class.calls] == [True, False]
+    for call in processing_class.calls:
+        assert call["add_generation_prompt"] is True
+        assert call["continue_final_message"] is False
+        assert call["kwargs"]["enable_thinking"] is False
+        assert call["messages"] == [{"role": "user", "content": "question"}]
+    assert [processing_class.decode(ids) for ids in first_render] == [
+        "user:question|assistant:",
+        "user:question|assistant:AB",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("partial", "enable_thinking"),
+    [
+        ("", True),
+        ("<think>\nWorking on", True),
+        ("<think>\nDone\n</think>\n\nAnswer", True),
+        ("\n  \tanswer  \r\n", True),
+        (" \n\t", True),
+        ("Plain text", True),
+        ("Plain text", False),
+        ('<tool_call>\n{"name": "search", "arguments": ', True),
+    ],
+)
+def test_qwen_prefix_is_exact_generation_prompt_plus_partial(
+    qwen_tokenizer: PreTrainedTokenizerFast, partial: str, enable_thinking: bool
+) -> None:
+    runtime = OmniOPDTeacherRuntime(
+        key="default",
+        model_config=make_model_config(max_model_len=512),
+        client=TeacherClient([[65]]),
+        processing_class=qwen_tokenizer,
+        apply_chat_template_kwargs={"enable_thinking": enable_thinking},
+    )
+    partial_ids = qwen_tokenizer.encode(partial, add_special_tokens=False)
+    contexts = build_teacher_prefix_contexts(
+        raw_prompt=[Message(role="user", content="question")],
+        response_ids=[*partial_ids, ord("!")],
+        chunks=[make_chunk(0, len(partial_ids))],
+        student_tokenizer=qwen_tokenizer,
+        agent_name="single_turn_agent",
+    )
+    prefix_ids = render_teacher_prefix_ids(runtime, OmniOPDTeacherPrefixCache(1), contexts, max_new_tokens=2)[0]
+    prompt = "<bos><|im_start|>user\nquestion<|im_end|>\n<|im_start|>assistant\n"
+    if not enable_thinking:
+        prompt += "<think>\n\n</think>\n\n"
+    assert qwen_tokenizer.decode(prefix_ids, skip_special_tokens=False) == prompt + partial
+    assert prefix_ids == qwen_tokenizer.encode(prompt + partial, add_special_tokens=False)
 
 
 def test_render_teacher_prefix_ids_validates_max_model_len() -> None:
@@ -688,8 +894,6 @@ def test_generate_one_rollout_does_not_hold_global_semaphore_while_waiting_for_r
 async def test_builtin_provider_distinguishes_immediate_eos_from_failed_generation(
     monkeypatch: pytest.MonkeyPatch, reason: str | None
 ) -> None:
-    from dataclasses import replace
-
     client = TeacherClient([])
     calls: list[str] = []
 
@@ -950,16 +1154,89 @@ def test_load_teacher_continuation_provider_loads_external_provider_without_adap
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("student", "teacher"), [("vllm", "sglang"), ("sglang", "vllm")])
+async def test_mixed_backend_teacher_processes_media_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, student: str, teacher: str
+) -> None:
+    model = make_model_config(max_model_len=128)
+    model.inference.name = teacher
+    server = Mock()
+    send = AsyncMock(return_value=TokenOutput(token_ids=[65], stop_reason="completed"))
+    server.generate.remote = send
+    balancer = Mock()
+    balancer.require_acquire_fields.remote = AsyncMock(return_value=[])
+    balancer.require_release_fields.remote = AsyncMock(return_value=[])
+    balancer.acquire_server.remote = AsyncMock(return_value=("server", server))
+    manager = Mock(spec=MultiTeacherModelManager)
+    manager.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(name=student)))
+    manager.distillation_config = SimpleNamespace(teacher_models={"default": model})
+    manager.teacher_model_managers = {"default": SimpleNamespace(load_balancer_handle=balancer)}
+    client = MultiTeacherModelManager.get_client(manager)["default"]
+    route = TeacherClientRoute("default", model, client)
+    processor = Mock(
+        image_token="<image>",
+        image_token_id=42,
+        image_processor=SimpleNamespace(model_input_names=["pixel_values"]),
+        tokenizer=TeacherTokenizer(),
+        decode=TeacherTokenizer().decode,
+        return_value={
+            "input_ids": [[1, 42, 42, 42, 2, 65]],
+            "pixel_values": ["teacher image"],
+            "pixel_values_videos": ["teacher video"],
+            "video_grid_thw": [[1, 2, 2]],
+        },
+    )
+    processor.apply_chat_template.return_value = "<image><video>assistant:"
+    monkeypatch.setattr("verl.experimental.omniopd.teacher_prefix.hf_processor", lambda path: processor)
+    provider = DefaultVerlTeacherContinuationProvider(1, {}, frozenset({"default"}), 4, {})
+    media = {"images": ["raw image"], "videos": ["raw video"], "mm_processor_output": ["wrong student features"]}
+    options = {"images_kwargs": {"max_pixels": 2048}}
+    request = make_request(prefix_context_count=2, rollout_count=1)
+    context = request.prefix_contexts[1]
+    request = replace(
+        request, prefix_contexts=(context,), teacher_route=route, multi_modal_data=media, mm_processor_kwargs=options
+    )
+    await provider.generate_batch(request)
+    processor.assert_called_once_with(
+        text=["<image><video>assistant:A"],
+        images=media["images"],
+        videos=media["videos"],
+        return_tensors="pt",
+        add_special_tokens=False,
+        **options,
+    )
+    assert send.await_args is not None
+    sent = send.await_args.kwargs
+    assert sent["prompt_ids"] == [1, 42, 42, 42, 2, 65]
+    assert sent["mm_processor_kwargs"] == options
+    assert not provider.prefix_cache.entries
+    if teacher == "sglang":
+        assert sent["video_data"] == [
+            {"format": "processor_output", "pixel_values_videos": ["teacher video"], "video_grid_thw": [[1, 2, 2]]}
+        ]
+        assert build_sglang_image_payload(processor, sent["image_data"], sent["prompt_ids"], options) == [
+            {"format": "processor_output", "pixel_values": ["teacher image"]}
+        ]
+    else:
+        assert sent["video_data"] == ["raw video"]
+    processor.return_value["input_ids"] = [[1, 42, 42, 2, 65]]
+    await provider.generate_batch(replace(request, multi_modal_data={**media, "images": ["smaller"]}))
+    assert send.await_args.kwargs["prompt_ids"] == [1, 42, 42, 2, 65]
+
+
 def test_default_verl_teacher_provider_generates_decoded_texts_with_admission_control(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run_test() -> None:
-        processing_class = TeacherProcessingClass()
-        monkeypatch.setattr("verl.experimental.omniopd.teacher_prefix.hf_processor", lambda model_path: None)
-        monkeypatch.setattr(
-            "verl.experimental.omniopd.teacher_prefix.hf_tokenizer",
-            lambda model_path: processing_class,
+        tokenizer = TeacherTokenizer()
+        processor = Mock(
+            tokenizer=tokenizer,
+            decode=tokenizer.decode,
+            side_effect=lambda text, **kwargs: {"input_ids": tokenizer.encode(text[0], add_special_tokens=False)},
         )
+        processor.apply_chat_template = TeacherProcessingClass().apply_chat_template
+        monkeypatch.setattr("verl.experimental.omniopd.teacher_prefix.hf_processor", lambda model_path: processor)
         client = TeacherClient([[65, 66], [67, 68], [69, 70], [71, 72]])
         route = TeacherClientRoute("default", make_model_config(max_connections=2), client)
         contexts = build_teacher_prefix_contexts(
@@ -1191,7 +1468,6 @@ def test_real_small_teacher_continuation_server_smoke(monkeypatch: pytest.Monkey
     ray = pytest.importorskip("ray")
 
     from verl.experimental.teacher_loop import teacher_model as teacher_model_module
-    from verl.experimental.teacher_loop.teacher_model import MultiTeacherModelManager
     from verl.workers.config import (
         DistillationConfig,
         DistillationLossConfig,

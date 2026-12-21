@@ -16,11 +16,20 @@ import asyncio
 import importlib.util
 import types
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from verl.experimental.omniopd.chunking import OmniOPDChunk
+from verl.experimental.omniopd.teacher_metrics import validate_teacher_continuation_batch
+from verl.experimental.omniopd.teacher_prefix import OmniOPDTeacherPrefixContext
+from verl.experimental.omniopd.teacher_provider import (
+    OmniOPDTeacherContinuationProvider,
+    OmniOPDTeacherContinuationRequest,
+    gather_teacher_tasks,
+)
 from verl.experimental.omniopd.verification import (
     OmniOPDScoringInput,
     OmniOPDVerifier,
@@ -302,3 +311,340 @@ def test_generic_verifier_edit_distance_and_rouge_helpers() -> None:
         generic_verifier.compute_normalized_edit_distance_similarity(1, "x")
     with pytest.raises(TypeError, match="rouge1 inputs must be str"):
         generic_verifier.compute_rouge1_unigram_overlap("x", 1)
+
+
+MockTeacher = tuple[OmniOPDTeacherContinuationProvider, AsyncMock]
+
+
+def make_anthropic_teacher(monkeypatch: pytest.MonkeyPatch, max_concurrency: int) -> MockTeacher:
+    anthropic = pytest.importorskip("anthropic")
+    from examples.on_policy_distillation_trainer.anthropic_teacher_provider import AnthropicTeacherContinuationProvider
+
+    usage = types.SimpleNamespace(
+        input_tokens=7, output_tokens=2, cache_read_input_tokens=5, cache_creation_input_tokens=3
+    )
+    create = AsyncMock(return_value=types.SimpleNamespace(content=[], stop_reason="end_turn", usage=usage))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    with patch.object(anthropic, "AsyncAnthropic") as client:
+        client.return_value.messages.create = create
+        return AnthropicTeacherContinuationProvider("offline", max_concurrency), create
+
+
+@pytest.fixture
+def anthropic_teacher(monkeypatch: pytest.MonkeyPatch) -> MockTeacher:
+    return make_anthropic_teacher(monkeypatch, 1)
+
+
+def anthropic_request(
+    *history: Mapping[str, object], tools: tuple[Mapping[str, object], ...] = (), prefill: str = ""
+) -> OmniOPDTeacherContinuationRequest:
+    messages: list[Mapping[str, object]] = [
+        {"role": "system", "content": "instructions"},
+        {"role": "user", "content": " question "},
+        *history,
+    ]
+    if prefill:
+        messages.append({"role": "assistant", "content": prefill})
+    context = OmniOPDTeacherPrefixContext(
+        chunk=make_chunk(0),
+        raw_prompt=(),
+        response_prefix_ids=(),
+        messages=tuple(messages),
+        partial_assistant_text=prefill,
+        tool_schemas=tools,
+    )
+    return OmniOPDTeacherContinuationRequest(
+        route_key=None,
+        teacher_route=None,
+        prefix_contexts=(context,),
+        rollout_count=1,
+        max_tokens=8,
+        temperature=0.5,
+        top_p=1.0,
+        ignore_eos=False,
+        require_exact_length=False,
+        request_timeout=1.0,
+        max_attempts=3,
+        retry_delay=0.0,
+        multi_modal_data=None,
+        mm_processor_kwargs=None,
+    )
+
+
+def tool_call(call_id: str | None = None, arguments: object = "{}") -> dict[str, object]:
+    call: dict[str, object] = {"type": "function", "function": {"name": "lookup", "arguments": arguments}}
+    if call_id is not None:
+        call["id"] = call_id
+    return call
+
+
+@pytest.mark.asyncio
+async def test_anthropic_parallel_tools_and_cached_result(anthropic_teacher: MockTeacher) -> None:
+    teacher, create = anthropic_teacher
+    parameters = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+    schema = {"type": "function", "function": {"name": "lookup", "description": "Find n", "parameters": parameters}}
+    calls = [tool_call("a", {"n": 1}), tool_call("b", '{"n":2}'), tool_call(), tool_call()]
+    request = anthropic_request(
+        {"role": "assistant", "content": "Checking ", "tool_calls": calls},
+        {"role": "tool", "content": "two", "tool_call_id": "b"},
+        {"role": "tool", "content": "one", "tool_call_id": "a"},
+        {"role": "tool", "content": "three"},
+        {"role": "tool", "content": "four"},
+        tools=(schema,),
+    )
+    create.return_value.stop_reason = "max_tokens"
+    create.return_value.content = [types.SimpleNamespace(type="text", text=part) for part in ("the ", "answer")]
+    assert (await teacher.generate_batch(request))["texts"] == [["the answer"]]
+    await teacher.generate_batch(request)
+    assert create.await_args_list[0] == create.await_args_list[1]
+    payload = create.await_args_list[0].kwargs
+    assert payload["tools"] == [{"name": "lookup", "description": "Find n", "input_schema": parameters}]
+    user, assistant, results = payload["messages"]
+    assert user == {"role": "user", "content": " question "}
+    assert assistant["role"] == "assistant"
+    assert assistant["content"][:3] == [
+        {"type": "text", "text": "Checking "},
+        {"type": "tool_use", "id": "a", "name": "lookup", "input": {"n": 1}},
+        {"type": "tool_use", "id": "b", "name": "lookup", "input": {"n": 2}},
+    ]
+    first, second = (block["id"] for block in assistant["content"][3:])
+    assert first and second and first != second
+    assert results == {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "b", "content": "two"},
+            {"type": "tool_result", "tool_use_id": "a", "content": "one"},
+            {"type": "tool_result", "tool_use_id": first, "content": "three"},
+            {"type": "tool_result", "tool_use_id": second, "content": "four", "cache_control": {"type": "ephemeral"}},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_anthropic_marks_omitted_results_without_disclosing_outputs(anthropic_teacher: MockTeacher) -> None:
+    teacher, create = anthropic_teacher
+    request = anthropic_request(
+        {"role": "assistant", "content": "Checking", "tool_calls": [tool_call("a", '{"n":1}'), tool_call()]},
+        prefill="next",
+    )
+    context = replace(
+        request.prefix_contexts[0],
+        include_tool_results=False,
+        tool_result_messages=({"role": "tool", "tool_call_id": "a", "content": "private output"},),
+    )
+    await teacher.generate_batch(replace(request, prefix_contexts=(context,)))
+    payload = create.await_args_list[0].kwargs
+    assert "private output" not in str(payload)
+    user, assistant, results, prefill = payload["messages"]
+    assert user == {"role": "user", "content": " question "}
+    anonymous_id = assistant["content"][2]["id"]
+    assert assistant == {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Checking"},
+            {"type": "tool_use", "id": "a", "name": "lookup", "input": {"n": 1}},
+            {"type": "tool_use", "id": anonymous_id, "name": "lookup", "input": {}},
+        ],
+    }
+    assert results == {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": call_id, "content": "[Tool result omitted by configuration]"}
+            for call_id in ("a", anonymous_id)
+        ],
+    }
+    assert prefill == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "next", "cache_control": {"type": "ephemeral"}}],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("calls", "result_ids", "error"),
+    [
+        ([tool_call("a"), tool_call("a")], [], "duplicate tool call"),
+        ([tool_call("a"), tool_call("b")], ["a", "a"], "duplicate"),
+        ([tool_call("a")], ["a", "a"], "duplicate"),
+        ([tool_call("a")], [None], "mismatched"),
+        ([tool_call()], ["x"], "mismatched"),
+        ([tool_call("a")], ["x"], "mismatched"),
+        ([tool_call()], [], "missing tool result"),
+        ([tool_call(arguments="[]")], [None], "JSON object"),
+        ([tool_call(arguments="invalid")], [None], "JSON object"),
+    ],
+)
+async def test_anthropic_rejects_invalid_history(
+    anthropic_teacher: MockTeacher, calls: list[dict[str, object]], result_ids: list[str | None], error: str
+) -> None:
+    teacher, create = anthropic_teacher
+    request = anthropic_request(
+        {"role": "assistant", "content": None, "tool_calls": calls},
+        *({"role": "tool", "tool_call_id": result_id, "content": "x"} for result_id in result_ids),
+        prefill="next",
+    )
+    with pytest.raises(ValueError, match=error):
+        await teacher.generate_batch(request)
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_preserves_text_and_counts_empty_end_turn_once(anthropic_teacher: MockTeacher) -> None:
+    teacher, create = anthropic_teacher
+    request = anthropic_request({"role": "user", "content": " next "}, prefill="  answer")
+    batch = await teacher.generate_batch(request)
+    create.assert_awaited_once()
+    payload = create.await_args_list[0].kwargs
+    assert "tools" not in payload
+    assert payload["system"] == "instructions"
+    assert payload["extra_body"] == {"temperature": 0.5}
+    assert payload["extra_headers"] == {"anthropic-version": "2023-06-01"}
+    assert payload["messages"] == [
+        {"role": "user", "content": " question \n next "},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "  answer", "cache_control": {"type": "ephemeral"}}],
+        },
+    ]
+    texts, metrics = validate_teacher_continuation_batch(request, batch)
+    assert texts == [[""]]
+    assert metrics["empty_continuation_count"] == 1
+    assert metrics["retry_count"] == 0
+    assert metrics["prefix_token_lengths"] == [15]
+    assert metrics["generated_token_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_rejects_trailing_prefill_whitespace_before_request(anthropic_teacher: MockTeacher) -> None:
+    teacher, create = anthropic_teacher
+    for prefix in ("answer ", "answer\n", "\t"):
+        with pytest.raises(ValueError, match="trailing whitespace.*chunk boundary"):
+            await teacher.generate_batch(anthropic_request(prefill=prefix))
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "block_type", "text"),
+    [
+        ("tool_use", "tool_use", ""),
+        ("refusal", "text", "no"),
+        ("error", "text", ""),
+        ("max_tokens", "text", " "),
+        ("stop_sequence", "text", ""),
+        ("end_turn", "tool_use", ""),
+    ],
+)
+async def test_anthropic_rejects_noncontinuations(
+    anthropic_teacher: MockTeacher, reason: str, block_type: str, text: str
+) -> None:
+    teacher, create = anthropic_teacher
+    create.return_value.stop_reason = reason
+    create.return_value.content = [types.SimpleNamespace(type=block_type, text=text)]
+    with pytest.raises(ValueError, match="stop reason|without natural end_turn|text-only"):
+        await teacher.generate_batch(anthropic_request())
+    create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("chunks", "successful_calls"), [(1, 1), (2, 0)])
+async def test_anthropic_stops_queued_rollouts_after_invalid_response(
+    anthropic_teacher: MockTeacher, chunks: int, successful_calls: int
+) -> None:
+    teacher, create = anthropic_teacher
+    request = anthropic_request()
+    request = replace(request, prefix_contexts=request.prefix_contexts * chunks, rollout_count=4)
+    create.side_effect = [create.return_value] * successful_calls + [types.SimpleNamespace(stop_reason="refusal")]
+    with pytest.raises(ValueError, match="stop reason.*refusal"):
+        await teacher.generate_batch(request)
+    assert create.await_count == successful_calls + 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stops_queued_requests_from_other_rows(anthropic_teacher: MockTeacher) -> None:
+    teacher, create = anthropic_teacher
+    failed = asyncio.Event()
+    request = replace(anthropic_request(), batch_failed=failed)
+    create.side_effect = [types.SimpleNamespace(stop_reason="refusal"), create.return_value]
+    results = await asyncio.gather(
+        teacher.generate_batch(request), teacher.generate_batch(request), return_exceptions=True
+    )
+    assert isinstance(results[0], ValueError)
+    assert isinstance(results[1], asyncio.CancelledError)
+    assert failed.is_set()
+    create.assert_awaited_once()
+    await teacher.generate_batch(anthropic_request())
+    assert create.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_refusal_survives_cross_row_cancellation_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    teacher, create = make_anthropic_teacher(monkeypatch, 2)
+    failed = asyncio.Event()
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+    request = anthropic_request()
+    request = replace(request, prefix_contexts=request.prefix_contexts * 2, batch_failed=failed, rollout_count=2)
+
+    async def respond(**kwargs: object) -> types.SimpleNamespace:
+        if create.await_count == 1:
+            await started.wait()
+            return types.SimpleNamespace(stop_reason="refusal")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+        return create.return_value
+
+    create.side_effect = respond
+    rows = [asyncio.create_task(teacher.generate_batch(request)) for row in range(2)]
+    batch = asyncio.create_task(gather_teacher_tasks(rows, failed))
+    try:
+        await asyncio.wait_for(cleaning.wait(), timeout=2)
+        await asyncio.wait_for(asyncio.wait([rows[1]]), timeout=2)
+        assert not batch.done()
+    finally:
+        release.set()
+    with pytest.raises(ValueError, match="stop reason.*refusal"):
+        await asyncio.wait_for(batch, timeout=2)
+    assert cleaned.is_set() and all(row.done() for row in rows)
+    assert create.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_cancels_and_drains_parallel_rollouts_after_primer(monkeypatch: pytest.MonkeyPatch) -> None:
+    teacher, create = make_anthropic_teacher(monkeypatch, 2)
+    sibling_started = asyncio.Event()
+    sibling_cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(**kwargs: object) -> types.SimpleNamespace:
+        if create.await_count == 1:
+            await asyncio.sleep(0)
+            assert create.await_count == 1
+            return create.return_value
+        if create.await_count == 2:
+            await sibling_started.wait()
+            raise RuntimeError("request failed")
+        sibling_started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            sibling_cancelled.set()
+            raise
+        return create.return_value
+
+    create.side_effect = respond
+    try:
+        with pytest.raises(RuntimeError, match="request failed"):
+            await teacher.generate_batch(replace(anthropic_request(), rollout_count=4))
+        assert sibling_cancelled.is_set()
+        assert create.await_count == 3
+    finally:
+        release.set()

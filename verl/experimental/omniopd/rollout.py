@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import math
 from collections.abc import Mapping, Sequence
 from typing import TypedDict
@@ -79,6 +80,7 @@ class OmniOPDRolloutBuilder:
         response_role_mask: object = None,
         multi_modal_data: object = None,
         mm_processor_kwargs: object = None,
+        batch_failed: asyncio.Event | None = None,
     ) -> OmniOPDRolloutResult:
         if len(response_ids) != len(response_mask):
             raise ValueError("response_ids and response_mask must have the same length")
@@ -172,6 +174,7 @@ class OmniOPDRolloutBuilder:
                 ignore_eos=teacher_config.ignore_eos,
                 require_exact_length=teacher_config.require_exact_length,
                 prefix_contexts=prefix_contexts,
+                batch_failed=batch_failed,
             )
             verifier_config = self.omniopd_config.verifier
             verifier_results, verifier_metrics = await verify_omniopd_chunks(

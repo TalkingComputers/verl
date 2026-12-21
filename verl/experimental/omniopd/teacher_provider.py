@@ -113,6 +113,7 @@ class OmniOPDTeacherContinuationRequest:
     multi_modal_data: Optional[dict[str, Any]]
     mm_processor_kwargs: Optional[dict[str, Any]]
     started_at: float = field(default_factory=time.perf_counter, compare=False, repr=False)
+    batch_failed: asyncio.Event | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

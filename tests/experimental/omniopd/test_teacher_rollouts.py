@@ -324,6 +324,53 @@ def test_multimodal_prefix_preserves_placeholders_without_future_tool_images() -
         visible_teacher_media({"images": ["initial"]}, contexts[1])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spans", [True, False])
+async def test_omitted_tool_media_preserves_later_user_indices(spans: bool) -> None:
+    history = [
+        Message(role="user", content=[{"type": "audio"}]),
+        Message(role="tool", content=[{"type": "image"}, {"type": "audio"}, {"type": "video"}]),
+        Message(role="user", content=[{"type": "image"}, {"type": "audio"}]),
+    ]
+    provider = Mock()
+    provider.generate_batch = AsyncMock(
+        return_value={"texts": [["ok"]], "generated_token_count": 1, "max_tokens_enforced": True}
+    )
+    manager = OmniOPDTeacherRolloutManager(None, provider, 5.0, 1, 0.0)
+    await manager.generate_rollouts_for_prefixes(
+        raw_prompt=history,
+        response_ids=[65],
+        chunks=[make_chunk(0, 0)],
+        student_tokenizer=StudentTokenizer(),
+        agent_name="tool_agent" if spans else "single_turn_agent",
+        rollout_count=1,
+        max_tokens=3,
+        temperature=1.0,
+        top_p=1.0,
+        ignore_eos=False,
+        require_exact_length=False,
+        assistant_turn_spans=[{"start_token": 0, "end_token": 1}] if spans else None,
+        message_snapshots=[history] if spans else None,
+        assistant_messages=[{"role": "assistant", "content": "A"}],
+        tool_result_messages=[],
+        response_role_mask=["assistant_text"],
+        include_tool_results=False,
+        multi_modal_data={
+            "images": ["tool image", "user image"],
+            "audio": ["first", "tool audio", "last"],
+            "videos": ["tool video"],
+        },
+    )
+    sent = provider.generate_batch.await_args.args[0]
+    assert sent.multi_modal_data == {"images": ["user image"], "audio": ["first", "last"]}
+    context = sent.prefix_contexts[0]
+    assert [message.role for message in context.raw_prompt] == ["user", "user"]
+    assert [message["role"] for message in context.messages] == ["user", "user"]
+    assert context.tool_result_messages == ()
+    with pytest.raises(ValueError, match="missing image"):
+        visible_teacher_media({"audio": ["first", "tool", "last"], "images": ["tool only"]}, context)
+
+
 def test_teacher_client_router_matches_distillation_routing_semantics() -> None:
     default_config = make_model_config()
     client = TeacherClient([[65]])

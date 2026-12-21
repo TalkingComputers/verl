@@ -92,6 +92,26 @@ class OmniOPDTeacherPrefixContext:
     tool_result_messages: tuple[Mapping[str, object], ...] = ()
     tool_schema_policy: str = "none"
     include_tool_results: bool = True
+    media_indices: tuple[tuple[str, int], ...] = ()
+
+
+def visible_media_indices(
+    history: Sequence[Mapping[str, object]], include_tool_results: bool
+) -> tuple[tuple[str, int], ...]:
+    offsets = {"image": 0, "video": 0, "audio": 0}
+    indices: list[tuple[str, int]] = []
+    for message in history:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            kind = block.get("type") if isinstance(block, Mapping) else None
+            if not isinstance(kind, str) or kind not in offsets:
+                continue
+            if include_tool_results or message["role"] != "tool":
+                indices.append((kind, offsets[kind]))
+            offsets[kind] += 1
+    return tuple(indices)
 
 
 class OmniOPDTeacherPrefixCache:
@@ -183,6 +203,11 @@ def build_single_turn_prefix_contexts(
     raw_prompt_tuple = tuple(
         message if isinstance(message, Message) else Message.model_validate(message) for message in raw_prompt
     )
+    history = messages_to_chat_template_dicts(raw_prompt_tuple)
+    indices = visible_media_indices(history, include_tool_results)
+    if not include_tool_results:
+        raw_prompt_tuple = tuple(message for message in raw_prompt_tuple if message.role != "tool")
+        history = [message for message in history if message["role"] != "tool"]
     contexts: list[OmniOPDTeacherPrefixContext] = []
     for chunk in chunks:
         start_token = chunk["start_token"]
@@ -190,11 +215,7 @@ def build_single_turn_prefix_contexts(
             raise ValueError("chunk start_token must be in [0, len(response_ids)]")
         response_prefix_ids = tuple(int(token_id) for token_id in response_ids[:start_token])
         partial_assistant_text = student_tokenizer.decode(list(response_prefix_ids), skip_special_tokens=True)
-        messages: list[Mapping[str, object]] = [
-            to_chat_template_dict(message)
-            for message in raw_prompt_tuple
-            if include_tool_results or message.role != "tool"
-        ]
+        messages: list[Mapping[str, object]] = list(history)
         if partial_assistant_text:
             messages.append({"role": "assistant", "content": partial_assistant_text})
         contexts.append(
@@ -207,6 +228,7 @@ def build_single_turn_prefix_contexts(
                 tool_schemas=tool_schemas,
                 tool_schema_policy=tool_schema_policy,
                 include_tool_results=include_tool_results,
+                media_indices=indices,
             )
         )
     return contexts
@@ -248,6 +270,8 @@ def build_message_span_prefix_contexts(
     raw_prompt_tuple = tuple(
         message if isinstance(message, Message) else Message.model_validate(message) for message in raw_prompt
     )
+    if not include_tool_results:
+        raw_prompt_tuple = tuple(message for message in raw_prompt_tuple if message.role != "tool")
     contexts: list[OmniOPDTeacherPrefixContext] = []
     for chunk in chunks:
         start_token = chunk["start_token"]
@@ -263,6 +287,7 @@ def build_message_span_prefix_contexts(
         turn_prefix_ids = tuple(int(token_id) for token_id in response_ids[turn_start:start_token])
         partial_assistant_text = student_tokenizer.decode(list(turn_prefix_ids), skip_special_tokens=True)
         snapshot_messages = tuple(to_chat_template_dict(message) for message in snapshots[turn_index])
+        indices = visible_media_indices(snapshot_messages, include_tool_results)
         if not include_tool_results:
             snapshot_messages = tuple(message for message in snapshot_messages if message["role"] != "tool")
         messages: list[Mapping[str, object]] = list(snapshot_messages)
@@ -293,6 +318,7 @@ def build_message_span_prefix_contexts(
                 tool_schemas=tool_schemas,
                 tool_schema_policy=tool_schema_policy,
                 include_tool_results=include_tool_results,
+                media_indices=indices,
                 chunk_role=chunk_role,
                 assistant_turn_index=turn_index,
                 assistant_turn_span=span,

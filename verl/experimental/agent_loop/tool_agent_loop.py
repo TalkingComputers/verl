@@ -283,10 +283,21 @@ class ToolAgentLoop(AgentLoopBase):
             last_span = agent_data.omniopd_assistant_turn_spans[-1]
             last_span["end_token"] = min(last_span["end_token"], start_token)
         del agent_data.omniopd_response_role_mask[start_token:]
-        serialized_messages = copy.deepcopy(tool_messages)
-        agent_data.omniopd_tool_result_messages.append(serialized_messages)
         if agent_data.omniopd_include_tool_results:
+            agent_data.omniopd_tool_result_messages.append(copy.deepcopy(tool_messages))
             agent_data.omniopd_transcript_messages.extend(copy.deepcopy(tool_messages))
+        else:
+            agent_data.omniopd_tool_result_messages.append([])
+            for message in tool_messages:
+                content = message.get("content")
+                if isinstance(content, list):
+                    placeholders = [
+                        {"type": block["type"]}
+                        for block in content
+                        if isinstance(block, Mapping) and block.get("type") in ("image", "video", "audio")
+                    ]
+                    if placeholders:
+                        agent_data.omniopd_transcript_messages.append({"role": "tool", "content": placeholders})
         self.set_omniopd_response_roles(agent_data, start_token, end_token, "tool_response")
 
     def set_omniopd_response_roles(

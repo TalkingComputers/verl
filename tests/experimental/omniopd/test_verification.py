@@ -560,6 +560,23 @@ async def test_anthropic_stops_queued_rollouts_after_invalid_response(
 
 
 @pytest.mark.asyncio
+async def test_anthropic_stops_queued_requests_from_other_rows(anthropic_teacher: MockTeacher) -> None:
+    teacher, create = anthropic_teacher
+    failed = asyncio.Event()
+    request = replace(anthropic_request(), batch_failed=failed)
+    create.side_effect = [types.SimpleNamespace(stop_reason="refusal"), create.return_value]
+    results = await asyncio.gather(
+        teacher.generate_batch(request), teacher.generate_batch(request), return_exceptions=True
+    )
+    assert isinstance(results[0], ValueError)
+    assert isinstance(results[1], asyncio.CancelledError)
+    assert failed.is_set()
+    create.assert_awaited_once()
+    await teacher.generate_batch(anthropic_request())
+    assert create.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_anthropic_cancels_and_drains_parallel_rollouts_after_primer(monkeypatch: pytest.MonkeyPatch) -> None:
     teacher, create = make_anthropic_teacher(monkeypatch, 2)
     sibling_started = asyncio.Event()

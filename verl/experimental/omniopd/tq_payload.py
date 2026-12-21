@@ -226,6 +226,7 @@ async def build_omniopd_tensors_for_batch(
     results: list[dict[str, object] | None] = [None] * batch_size
     non_padding_indices: list[int] = []
     empty_response_indices: set[int] = set()
+    batch_failed = asyncio.Event()
     coroutines = []
     for row_index, tag in enumerate(batch_tags):
         if tag.get("is_padding", False):
@@ -268,6 +269,7 @@ async def build_omniopd_tensors_for_batch(
                 response_role_mask=metadata.response_role_mask,
                 multi_modal_data=metadata.multi_modal_data,
                 mm_processor_kwargs=metadata.mm_processor_kwargs,
+                batch_failed=batch_failed,
             )
         )
 
@@ -275,6 +277,7 @@ async def build_omniopd_tensors_for_batch(
     try:
         gathered_results = await asyncio.gather(*tasks)
     except BaseException:
+        batch_failed.set()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

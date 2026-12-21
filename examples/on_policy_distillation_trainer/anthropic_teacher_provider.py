@@ -291,7 +291,7 @@ class AnthropicTeacherContinuationProvider:
                 params["system"] = system_text
             converted_prefixes.append(params)
         semaphore = self.get_semaphore()
-        failed = asyncio.Event()
+        failed = request.batch_failed if request.batch_failed is not None else asyncio.Event()
 
         async def generate_rollout(params: TeacherParams, primer: asyncio.Task[Rollout] | None = None) -> Rollout:
             if primer is not None:

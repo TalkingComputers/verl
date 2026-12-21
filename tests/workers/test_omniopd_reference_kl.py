@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -23,10 +25,29 @@ from tensordict.tensorclass import NonTensorData
 from verl.experimental.omniopd.reference_kl import (
     OMNIOPD_REFERENCE_KL_KEY,
     OmniOPDReferenceKLLoss,
+    OmniOPDReferenceKLProcessor,
     compute_reference_forward_kl_full_vocab,
     compute_reference_forward_kl_vocab_parallel,
     ensure_omniopd_reference_kl_strategy_supported,
+    get_distillation_logits_mode,
 )
+from verl.utils.tensor import tensordict_utils as tu
+
+
+def test_distillation_logits_mode_resolves_legacy_and_explicit_modes() -> None:
+    data = TensorDict({}, batch_size=[])
+    assert get_distillation_logits_mode(data) == "none"
+    tu.assign_non_tensor(data, distillation_use_topk=True)
+    assert get_distillation_logits_mode(data, use_fused_kernels=True) == "topk_logprobs"
+    tu.assign_non_tensor(data, distillation_use_topk=False, distillation_logits_mode="topk_logprobs")
+    assert get_distillation_logits_mode(data, use_fused_kernels=True) == "topk_logprobs"
+    tu.assign_non_tensor(data, distillation_logits_mode="reference_kl")
+    assert get_distillation_logits_mode(data) == "reference_kl"
+    with pytest.raises(ValueError, match="omniopd reference KL requires unfused logits"):
+        get_distillation_logits_mode(data, use_fused_kernels=True)
+    tu.assign_non_tensor(data, distillation_logits_mode="invalid")
+    with pytest.raises(ValueError, match="Unsupported distillation_logits_mode='invalid'"):
+        get_distillation_logits_mode(data)
 
 
 def test_reference_kl_strategy_guard_rejects_unqualified_backends_and_allows_fsdp():
@@ -158,11 +179,14 @@ def test_reference_forward_kl_vocab_parallel_gradient_correct_across_tp_ranks(tm
     assert metrics["grad_diff"] < 1e-4
 
 
-def test_omniopd_reference_kl_wrapper_runs_nested_reference_without_logit_payload():
+def test_omniopd_reference_kl_wrapper_runs_nested_reference_without_logit_payload() -> None:
+    prepare_batch = Mock()
+
     class FakeReferenceWorker:
-        def __init__(self, reference_logits: torch.Tensor):
+        def __init__(self, reference_logits: torch.Tensor) -> None:
             self.reference_logits = reference_logits
-            self.loss_fn = None
+            self.loss_fn: OmniOPDReferenceKLProcessor | None = None
+            self.prepare_batch_fn: Callable[..., object] | None = prepare_batch
             self.model_config = {"use_remove_padding": True}
             self.engine_config = SimpleNamespace(
                 use_dynamic_bsz=False,
@@ -170,16 +194,23 @@ def test_omniopd_reference_kl_wrapper_runs_nested_reference_without_logit_payloa
                 infer_micro_batch_size_per_gpu=4,
                 use_fused_kernels=False,
             )
-            self.seen_data = None
+            self.seen_data: TensorDict | None = None
 
-        def set_loss_fn(self, loss_fn):
+        def set_loss_fn(
+            self, loss_fn: OmniOPDReferenceKLProcessor | None, prepare_batch_fn: Callable[..., object] | None = None
+        ) -> None:
             self.loss_fn = loss_fn
+            self.prepare_batch_fn = prepare_batch_fn
 
-        def infer_batch(self, data):
+        def infer_batch(self, data: TensorDict) -> None:
             self.seen_data = data
-            return self.loss_fn(student_logits=self.reference_logits, data=data)
+            assert self.loss_fn is not None
+            with torch.no_grad():
+                self.loss_fn(student_logits=self.reference_logits, data=data)
 
-    def final_loss(model_output, data, dp_group):
+    def final_loss(
+        model_output: dict[str, torch.Tensor], data: TensorDict, dp_group: torch.distributed.ProcessGroup | None
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         return model_output[OMNIOPD_REFERENCE_KL_KEY].sum(), {}
 
     actor_logits = torch.randn(1, 4, 6, requires_grad=True)
@@ -193,12 +224,19 @@ def test_omniopd_reference_kl_wrapper_runs_nested_reference_without_logit_payloa
 
     data = TensorDict({"input_ids": torch.ones(1, 4, dtype=torch.long)}, batch_size=[1])
     data["max_token_len_per_gpu"] = NonTensorData(999)
+    tu.assign_non_tensor(data, compute_loss=False)
     output = wrapper(student_logits=actor_logits, data=data)
     assert set(output) == {OMNIOPD_REFERENCE_KL_KEY}
     assert output[OMNIOPD_REFERENCE_KL_KEY].shape == actor_logits.shape[:2]
+    assert reference_worker.seen_data is not None
+    assert reference_worker.seen_data["compute_loss"] is True
+    assert reference_worker.seen_data["distillation_logits_mode"] == "reference_kl"
     assert reference_worker.seen_data["max_token_len_per_gpu"] == 123
     assert reference_worker.seen_data["use_dynamic_bsz"] is False
     assert reference_worker.seen_data["micro_batch_size_per_gpu"] == 1
+    assert reference_worker.loss_fn is None
+    assert reference_worker.prepare_batch_fn is prepare_batch
+    assert data["compute_loss"] is False
     assert data["max_token_len_per_gpu"] == 999
     loss, metrics = wrapper(model_output=output, data=TensorDict({}, batch_size=[]), dp_group=None)
     loss.backward()

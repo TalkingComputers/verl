@@ -16,14 +16,13 @@ import asyncio
 from types import SimpleNamespace
 
 from verl.experimental.omniopd.chunking import OmniOPDChunk
-from verl.experimental.omniopd.teacher_prefix import OmniOPDTeacherRuntime, build_teacher_prefix_contexts
+from verl.experimental.omniopd.teacher_prefix import Message, OmniOPDTeacherRuntime, build_teacher_prefix_contexts
 from verl.experimental.omniopd.teacher_provider import (
     DefaultVerlTeacherContinuationProvider,
     OmniOPDTeacherContinuationRequest,
     TeacherClientRoute,
 )
 from verl.workers.rollout.replica import TokenOutput
-from verl.workers.rollout.schemas import Message
 
 MAX_CHUNKS = 10
 ROLLOUTS_PER_CHUNK = 10

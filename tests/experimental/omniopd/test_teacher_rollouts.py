@@ -21,6 +21,7 @@ import pytest
 from verl.experimental.omniopd.chunking import OmniOPDChunk
 from verl.experimental.omniopd.teacher_metrics import validate_teacher_continuation_batch
 from verl.experimental.omniopd.teacher_prefix import (
+    Message,
     OmniOPDTeacherPrefixCache,
     OmniOPDTeacherRuntime,
     build_teacher_prefix_cache_key,
@@ -40,7 +41,6 @@ from verl.experimental.omniopd.teacher_provider import (
 )
 from verl.experimental.omniopd.teacher_rollout import OmniOPDTeacherRolloutManager
 from verl.workers.rollout.replica import TokenOutput
-from verl.workers.rollout.schemas import Message
 
 
 class StudentTokenizer:
@@ -1167,7 +1167,7 @@ def test_real_small_teacher_continuation_server_smoke(monkeypatch: pytest.Monkey
         OmniOPDVerifierConfig,
         RolloutConfig,
     )
-    from verl.workers.rollout.llm_server import GlobalRequestLoadBalancer
+    from verl.workers.rollout.router import get_router_handle
 
     @ray.remote
     class FakeTeacherServer:
@@ -1188,7 +1188,7 @@ def test_real_small_teacher_continuation_server_smoke(monkeypatch: pytest.Monkey
             server_address = f"fake://{teacher_model_config.key}"
             self.server_handles = [server_handle]
             self.server_addresses = [server_address]
-            self.load_balancer_handle = GlobalRequestLoadBalancer.remote(servers={server_address: server_handle})
+            self.load_balancer_handle = get_router_handle(servers={server_address: server_handle})
 
     rollout = RolloutConfig(
         name="vllm",
@@ -1248,7 +1248,7 @@ def test_real_small_teacher_continuation_server_smoke(monkeypatch: pytest.Monkey
     ray.init(num_cpus=2, ignore_reinit_error=True)
     try:
         manager = MultiTeacherModelManager(
-            config=SimpleNamespace(distillation={}),
+            config=SimpleNamespace(distillation={}, actor_rollout_ref=SimpleNamespace(rollout=rollout)),
             resource_pool=SimpleNamespace(world_size=3),
         )
         router = TeacherClientRouter(

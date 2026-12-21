@@ -16,19 +16,76 @@ import gc
 import logging
 import os
 import time
+import weakref
 from typing import Any, AsyncGenerator, Generator
 
 import ray
 import torch
 from mooncake.engine import TransferEngine
-from vllm.distributed.utils import StatelessProcessGroup
+
+try:
+    from vllm.distributed.utils import StatelessProcessGroup
+except ImportError:
+    from sglang.srt.distributed.utils import StatelessProcessGroup
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry, TensorMeta
-from verl.utils.device import get_torch_device
-from verl.utils.net_utils import get_free_port
+from verl.utils.distributed.device import get_torch_device
+from verl.utils.distributed.net_utils import get_free_port
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _release_ascend_region(engine, device, ptr):
+    import acl
+
+    with torch.npu.device(device):
+        torch.npu.synchronize()
+        ret = engine.batch_unregister_memory([ptr])
+        if ret != 0:
+            logger.error("Keeping ACL allocation %#x after Mooncake deregistration failed: %s", ptr, ret)
+            return
+        ret = acl.rt.free(ptr)
+        if ret != 0:
+            logger.error("acl.rt.free(%#x) failed: %s", ptr, ret)
+
+
+def _register_ascend_region(engine, used_bytes, device):
+    import acl
+    import torch_npu
+
+    page_size = 2 << 20  # 2 MiB
+    size = (used_bytes + page_size - 1) // page_size * page_size
+    # aclrtMemMallocPolicy from acl_rt.h (pyACL takes the integer value).
+    acl_mem_malloc_huge_only = 1
+    ptr, ret = acl.rt.malloc(size, acl_mem_malloc_huge_only)
+    if ret != 0:
+        raise RuntimeError(f"acl.rt.malloc({size}, HUGE_ONLY) failed: {ret}")
+
+    try:
+        if ptr % page_size:
+            raise RuntimeError(f"ACL returned an unaligned huge-page base: {ptr:#x}")
+        # These torch-npu bindings create a non-owning, zero-copy byte tensor.
+        storage = torch_npu._C._construct_storage_from_data_pointer(ptr, device, size)
+        metadata = {"size": (size,), "stride": (1,), "dtype": torch.uint8, "storage_offset": 0}
+        region = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(metadata, storage)
+        if region.data_ptr() != ptr:
+            raise RuntimeError("torch-npu view does not start at the ACL allocation base")
+        ret = engine.batch_register_memory([ptr], [size])
+        if ret != 0:
+            raise RuntimeError(f"Mooncake registration failed for ACL base={ptr:#x}, bytes={size}: {ret}")
+    except BaseException:
+        free_ret = acl.rt.free(ptr)
+        if free_ret != 0:
+            logger.error("acl.rt.free(%#x) after initialization failure returned %s", ptr, free_ret)
+        raise
+
+    # The weights yielded to rollout also share this storage. Keep the native
+    # engine alive until the last view is gone. Each sync reuses the region.
+    cleanup = weakref.finalize(region.untyped_storage(), _release_ascend_region, engine, device, ptr)
+    cleanup.atexit = False  # The NPU runtime may already be shut down at interpreter exit
+    logger.info("Mooncake registered ACL huge-page allocation base=%#x bytes=%d device=%s", ptr, size, device)
+    return region
 
 
 @CheckpointEngineRegistry.register("mooncake")
@@ -76,13 +133,32 @@ class MooncakeCheckpointEngine(CheckpointEngine):
         self.session_id = f"{hostname}:{rpc_port}"
         self.hostname = hostname
 
-        self.buf = torch.empty(2 * self.bucket_size, dtype=torch.uint8, device=self.device)
-        self.magic_buf = torch.empty(4 * 1024, dtype=torch.uint8, device=self.device)
-        ret = self.engine.batch_register_memory(
-            [self.buf.data_ptr(), self.magic_buf.data_ptr()],
-            [2 * self.bucket_size, 4 * 1024],
-        )
-        assert ret == 0, f"batch_register_memory failed ret={ret}"
+        if self.device == "npu":
+            # ┌───────────────────┬───────────────────┬─────────────────┬──────────────────┬─────────┐
+            # │ Weight bucket A   │ Weight bucket B   │ Outgoing signal │ Incoming signals │ Padding │
+            # │ bucket_size       │ bucket_size       │ 4 KiB reserved  │ 4 B + 4 B        │         │
+            # └───────────────────┴───────────────────┴─────────────────┴──────────────────┴─────────┘
+            # The Ascend driver requires the region's start address to be page-aligned
+            payload_bytes = 2 * self.bucket_size
+            signal_offset = (payload_bytes + 3) // 4 * 4
+            recv_offset = signal_offset + 4096
+            used_bytes = recv_offset + 8
+            region = _register_ascend_region(self.engine, used_bytes, torch.device("npu", local_rank))
+            self.buf = region[:payload_bytes]
+            self.magic_buf = region[signal_offset:recv_offset]
+            self.magic_recv = region[recv_offset:used_bytes]
+            self.magic_recv.zero_()
+        else:
+            self.buf = torch.empty(2 * self.bucket_size, dtype=torch.uint8, device=self.device)
+            self.magic_buf = torch.empty(4 * 1024, dtype=torch.uint8, device=self.device)
+            # Separate buffer for receiving magic completion signals (one 4-byte slot per double-buffer)
+            # This prevents the next rank's magic write from corrupting data buffer contents.
+            self.magic_recv = torch.zeros(8, dtype=torch.uint8, device=self.device)
+            ret = self.engine.batch_register_memory(
+                [self.buf.data_ptr(), self.magic_buf.data_ptr(), self.magic_recv.data_ptr()],
+                [2 * self.bucket_size, 4 * 1024, 8],
+            )
+            assert ret == 0, f"batch_register_memory failed ret={ret}"
         logger.info(f"__init__ session_id={self.session_id}")
 
     def prepare(self) -> dict[str, Any]:
@@ -143,6 +219,7 @@ class MooncakeCheckpointEngine(CheckpointEngine):
         magic = torch.tensor([0xAB, 0xDC, 0xEF, 0x88], dtype=torch.uint8, device=self.device)
         while True:
             if torch.equal(buf[:4], magic):
+                buf[:4] = 0  # reset for next use
                 break
             await asyncio.sleep(0)
 
@@ -165,6 +242,7 @@ class MooncakeCheckpointEngine(CheckpointEngine):
         offset = 0
         should_wait = False
         bufs = [self.buf[: self.bucket_size], self.buf[self.bucket_size :]]
+        magic_slots = [self.magic_recv[:4], self.magic_recv[4:]]
         idx = 0
         current = bufs[idx]
 
@@ -177,6 +255,7 @@ class MooncakeCheckpointEngine(CheckpointEngine):
                 info = {
                     "bucket_meta": bucket_meta,
                     "ptr": current.data_ptr(),
+                    "magic_ptr": magic_slots[idx].data_ptr(),
                     "len": offset,
                     "is_last": False,
                 }
@@ -189,7 +268,7 @@ class MooncakeCheckpointEngine(CheckpointEngine):
                 offset = 0
 
                 if should_wait:
-                    await self.wait_for_complete(current)
+                    await self.wait_for_complete(magic_slots[idx])
                 should_wait = True
 
             assert offset + weight.nbytes <= self.bucket_size, (
@@ -209,11 +288,14 @@ class MooncakeCheckpointEngine(CheckpointEngine):
         info = {
             "bucket_meta": bucket_meta,
             "ptr": current.data_ptr(),
+            "magic_ptr": magic_slots[idx].data_ptr(),
             "len": offset,
             "is_last": True,
         }
         self.store.send_obj(info, 1)
-        await self.wait_for_complete(current)
+        await self.wait_for_complete(magic_slots[idx])
+        if should_wait:
+            await self.wait_for_complete(magic_slots[idx ^ 1])
 
         time_cost = time.time() - start_time
         bandwidth = total_bytes / time_cost / (1024 * 1024 * 1024)
@@ -227,58 +309,85 @@ class MooncakeCheckpointEngine(CheckpointEngine):
         self,
         global_steps: int | None = None,
     ) -> AsyncGenerator[tuple[str, torch.Tensor], None]:
-        """Receive weights using Mooncake TransferEngine"""
+        """Receive weights from the previous rank via RDMA.
+
+        Protocol:
+        1. Recv metadata from prev rank via TCPStore
+        2. RDMA-read data from prev rank's buffer
+        3. Forward metadata to next rank (if not last)
+        4. Yield weights to consumer
+        5. Write magic completion signal to prev rank's magic_ptr
+           (a dedicated magic_recv slot, NOT the data buffer, to avoid
+           transfer_sync_write local GPU side-effect corruption)
+        """
+        _magic = torch.tensor([0xAB, 0xDC, 0xEF, 0x88], dtype=torch.uint8, device=self.device)
+
         start_time = time.time()
         total_bytes = 0
         bufs = [self.buf[: self.bucket_size], self.buf[self.bucket_size :]]
+        magic_slots = [self.magic_recv[:4], self.magic_recv[4:]]
         idx = 0
         current = bufs[idx]
-        self.magic_buf[:4] = torch.tensor([0xAB, 0xDC, 0xEF, 0x88], dtype=torch.uint8, device=self.device)
+        self.magic_buf[:4] = _magic.clone()
 
         while True:
-            # 1 receive info from previous rank
             info = self.store.recv_obj(self.rank - 1)
             if idx >= 2 and self.rank < self.world_size - 1:
-                await self.wait_for_complete(current)
+                await self.wait_for_complete(magic_slots[idx % 2])
 
-            ptr = info["ptr"]
+            prev_ptr = info["ptr"]
+            prev_magic_ptr = info.get("magic_ptr")
+
             ret = self.engine.transfer_sync_read(
                 self.buffer_info["session_id"],
                 current.data_ptr(),
-                ptr,
+                prev_ptr,
                 info["len"],
             )
-            assert ret == 0, f"transfer_sync_read failed {ret}"
+            assert ret == 0
+
             total_bytes += info["len"]
 
-            # 2 send info to next rank
             info["ptr"] = current.data_ptr()
+            info["magic_ptr"] = magic_slots[idx % 2].data_ptr()
             if self.rank < self.world_size - 1:
                 self.store.send_obj(info, self.rank + 1)
 
-            # 3 yield tensor from current buffer
             for name, meta in info["bucket_meta"].items():
                 dtype, shape = meta["dtype"], meta["shape"]
                 size = dtype.itemsize * shape.numel()
                 tensor = current[meta["offset"] : meta["offset"] + size].view(dtype=dtype).view(shape)
                 yield name, tensor
 
-            # 4 write magic data to previous rank
-            ret = self.engine.transfer_sync_write(
-                self.buffer_info["session_id"],
-                self.magic_buf.data_ptr(),
-                ptr,
-                4,
-            )
-            assert ret == 0, f"transfer_sync_write failed {ret}"
+            get_torch_device().synchronize()
 
-            # 5 swap buffer
+            if prev_magic_ptr is not None:
+                ret = self.engine.transfer_sync_write(
+                    self.buffer_info["session_id"],
+                    self.magic_buf.data_ptr(),
+                    prev_magic_ptr,
+                    4,
+                )
+                assert ret == 0
+            else:
+                ret = self.engine.transfer_sync_write(
+                    self.buffer_info["session_id"],
+                    self.magic_buf.data_ptr(),
+                    prev_ptr,
+                    4,
+                )
+                assert ret == 0
+
             idx += 1
             current = bufs[idx % 2]
             get_torch_device().synchronize()
 
             if info["is_last"]:
                 break
+
+        if self.rank < self.world_size - 1:
+            for slot in range(min(idx, 2)):
+                await self.wait_for_complete(magic_slots[slot])
 
         time_cost = time.time() - start_time
         bandwidth = total_bytes / time_cost / (1024 * 1024 * 1024)

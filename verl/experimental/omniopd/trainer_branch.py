@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
@@ -32,8 +33,11 @@ from verl.trainer.distillation import (
     need_distillation_teacher_pool,
     need_sampled_reference_logprobs,
 )
-from verl.utils.debug import marked_timer
+from verl.utils.profiler import marked_timer
 from verl.workers.rollout.llm_server import LLMServerClient
+
+if TYPE_CHECKING:
+    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
 
 def create_omniopd_rollout_builder(
@@ -46,7 +50,8 @@ def create_omniopd_rollout_builder(
 ) -> OmniOPDRolloutBuilder | None:
     if loss_settings.teacher_signal != DistillationTeacherSignal.ROLLOUT_VERIFICATION:
         return None
-    if config.algorithm.rollout_correction.get("bypass_mode", False):
+    rollout_correction = config.algorithm.get("rollout_correction")
+    if rollout_correction and rollout_correction.get("bypass_mode", False):
         raise ValueError("omniopd_chunk requires actor entropy; disable algorithm.rollout_correction.bypass_mode")
     if not has_colocated_reference_policy:
         raise ValueError("omniopd_chunk requires colocated reference policy for exact reference-policy forward KL")
@@ -113,7 +118,7 @@ def build_omniopd_required_metadata_keys(config: DictConfig) -> tuple[str, ...]:
 
 
 def run_omniopd_after_sample(
-    trainer,
+    trainer: "PPOTrainer",
     batch: KVBatchMeta,
     metrics: dict[str, object],
     timing_raw: dict[str, object],
@@ -169,7 +174,7 @@ def run_omniopd_after_sample(
     return batch
 
 
-def prove_omniopd_reference_identity(trainer, batch: KVBatchMeta, metrics: dict[str, object]) -> None:
+def prove_omniopd_reference_identity(trainer: "PPOTrainer", batch: KVBatchMeta, metrics: dict[str, object]) -> None:
     if trainer.omniopd_reference_identity_proven:
         return
     is_resume = getattr(trainer, "omniopd_resumed_from_checkpoint", False)

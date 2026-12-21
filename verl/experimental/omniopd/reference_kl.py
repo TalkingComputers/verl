@@ -14,13 +14,32 @@
 
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import torch
+from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 OMNIOPD_REFERENCE_KL_KEY = "omniopd_reference_kl"
+
+
+def get_distillation_logits_mode(
+    data: TensorDict, *, use_fused_kernels: bool = False
+) -> Literal["none", "topk_logprobs", "reference_kl"]:
+    logits_mode = tu.get_non_tensor_data(data, key="distillation_logits_mode", default="none")
+    if logits_mode == "reference_kl":
+        if use_fused_kernels:
+            raise ValueError("omniopd reference KL requires unfused logits")
+        return "reference_kl"
+    if logits_mode not in ("none", "topk_logprobs"):
+        raise ValueError(
+            f"Unsupported distillation_logits_mode={logits_mode!r}; expected one of "
+            "['none', 'reference_kl', 'topk_logprobs']"
+        )
+    if logits_mode == "topk_logprobs" or tu.get_non_tensor_data(data, key="distillation_use_topk", default=False):
+        return "topk_logprobs"
+    return "none"
 
 
 def ensure_omniopd_reference_kl_strategy_supported(
@@ -250,6 +269,7 @@ class OmniOPDReferenceKLLoss:
             )
             start = time.perf_counter()
             saved_loss_fn = self.reference_worker.loss_fn
+            saved_prepare_batch_fn = self.reference_worker.prepare_batch_fn
             try:
                 self.reference_worker.set_loss_fn(processor)
                 reference_data = data.copy()
@@ -258,7 +278,9 @@ class OmniOPDReferenceKLLoss:
                     raise ValueError("omniopd reference KL requires non-empty actor microbatch")
                 tu.assign_non_tensor(
                     reference_data,
-                    use_remove_padding=self.reference_worker.model_config.get("use_remove_padding", False),
+                    compute_loss=True,
+                    distillation_logits_mode="reference_kl",
+                    use_remove_padding=self.reference_worker.model_config.get("use_remove_padding", True),
                     use_dynamic_bsz=False,
                     max_token_len_per_gpu=self.reference_worker.engine_config.infer_max_token_len_per_gpu,
                     micro_batch_size_per_gpu=micro_batch_size_per_gpu,
@@ -266,7 +288,7 @@ class OmniOPDReferenceKLLoss:
                 )
                 self.reference_worker.infer_batch(reference_data)
             finally:
-                self.reference_worker.set_loss_fn(saved_loss_fn)
+                self.reference_worker.set_loss_fn(saved_loss_fn, prepare_batch_fn=saved_prepare_batch_fn)
             self.reference_kl_seconds = time.perf_counter() - start
             if processor.reference_kl is None:
                 raise RuntimeError("omniopd reference worker did not produce reference KL")

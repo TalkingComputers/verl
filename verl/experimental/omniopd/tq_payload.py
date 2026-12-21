@@ -27,9 +27,9 @@ from transfer_queue import KVBatchMeta
 
 from verl.experimental.omniopd.rollout import OmniOPDRolloutBuilder
 from verl.experimental.omniopd.teacher_metrics import empty_teacher_metrics
+from verl.experimental.omniopd.teacher_prefix import Message
 from verl.experimental.omniopd.verification import empty_verifier_metrics
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
-from verl.workers.rollout.schemas import Message
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 OMNIOPD_TENSOR_KEYS: tuple[str, str, str] = (
     "omniopd_chunk_ids",
@@ -164,7 +164,7 @@ def unwrap_row_value(value: object, row_index: int) -> object:
         return item.item() if item.ndim == 0 else item
     if isinstance(value, np.ndarray):
         item = value[row_index] if value.ndim > 0 else value
-        return item.item() if hasattr(item, "item") else item
+        return item.tolist() if isinstance(item, np.ndarray | np.generic) else item
     if isinstance(value, list | tuple):
         return value[row_index]
     if hasattr(value, "data") and not isinstance(value, bytes | str):
@@ -525,7 +525,9 @@ def compute_omniopd_fields(
                 partition_id=batch.partition_id,
                 select_fields=[optional_field],
             )
-        except KeyError:
+        except (KeyError, ValueError) as error:
+            if isinstance(error, ValueError) and optional_field not in str(error):
+                raise
             tq_data[optional_field] = make_optional_metadata_stack(default_value, batch.keys)
             continue
         if optional_field in optional_data.keys():
@@ -579,20 +581,12 @@ def compute_omniopd_metrics(
     batch: KVBatchMeta,
     metrics: dict[str, object],
     global_steps: int,
-    epoch: int,
+    epoch: int | None,
 ) -> None:
     data = tq.kv_batch_get(
         keys=batch.keys,
         partition_id=batch.partition_id,
-        select_fields=[
-            "responses",
-            "response_mask",
-            "omniopd_chunk_ids",
-            "omniopd_chunk_targets",
-            "omniopd_audited_mask",
-            "old_log_probs",
-            "entropy",
-        ],
+        select_fields=["response_mask", *OMNIOPD_TENSOR_KEYS, "entropy"],
     ).to_padded_tensor()
     response_mask = data["response_mask"].bool()
     non_padding_mask = torch.tensor(
@@ -607,7 +601,8 @@ def compute_omniopd_metrics(
         data["omniopd_chunk_targets"][non_padding_mask],
     )
     metrics["training/global_step"] = global_steps
-    metrics["training/epoch"] = epoch
+    if epoch is not None:
+        metrics["training/epoch"] = epoch
     if response_lengths.numel() > 0:
         metrics["training/response_length/mean"] = response_lengths.mean().item()
         metrics["training/response_length/max"] = response_lengths.max().item()
@@ -677,6 +672,8 @@ def wrap_optional_metadata_value(value: object, field_name: str, keys: Sequence[
     """
     if isinstance(value, torch.Tensor | NonTensorData | NonTensorStack):
         return value
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
     if isinstance(value, list | tuple):
         if len(value) != len(keys):
             raise ValueError(f"omniopd optional metadata {field_name!r} row count must match TransferQueue key count")

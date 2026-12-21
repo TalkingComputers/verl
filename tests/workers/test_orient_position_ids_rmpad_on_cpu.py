@@ -23,8 +23,10 @@ inside ``apply_rotary_pos_emb`` with a seq-vs-channels size mismatch.
 
 import pytest
 import torch
+from tensordict import TensorDict
 
-from verl.workers.engine.fsdp.transformer_impl import orient_position_ids_rmpad
+from verl.utils.tensor import tensordict_utils as tu
+from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead, orient_position_ids_rmpad
 
 CHANNELS, TOTAL_NNZ = 4, 11
 
@@ -63,10 +65,18 @@ def test_ambiguous_square_buffer_prefers_channels_first():
     assert torch.equal(oriented.squeeze(1), values)
 
 
-def test_nested_jagged_collation_roundtrip():
+def test_nested_jagged_collation_roundtrip() -> None:
     rows = [torch.arange(CHANNELS * s).reshape(CHANNELS, s) for s in (3, 5, 7)]
-    nt = torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+    nt = tu.nested_tensor_from_tensor_list(rows, ragged_idx=2)
     total = sum(r.shape[1] for r in rows)
-    oriented = orient_position_ids_rmpad(nt.values(), total)
+    input_ids = torch.nested.nested_tensor_from_jagged(torch.arange(total), offsets=nt.offsets())
+    batch = TensorDict({"input_ids": input_ids, "position_ids": nt}, batch_size=[len(rows)])
+    tu.assign_non_tensor(batch, temperature=1.0)
+    engine = object.__new__(FSDPEngineWithLMHead)
+    engine.use_ulysses_sp = False
+    engine.pad_to_length = False
+    model_inputs, output_args = engine.prepare_model_inputs(batch)
+    assert output_args["pad_size"] == 0
+    oriented = model_inputs["position_ids"]
     assert oriented.shape == (CHANNELS, 1, total)
     assert torch.equal(oriented.squeeze(1), torch.cat(rows, dim=1))

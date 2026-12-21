@@ -27,10 +27,9 @@ from verl.experimental.omniopd.chunking import (
 )
 from verl.experimental.omniopd.scoring_text import prepare_omniopd_scoring_text
 from verl.experimental.omniopd.teacher_metrics import empty_teacher_metrics
-from verl.experimental.omniopd.teacher_prefix import build_teacher_prefix_contexts
+from verl.experimental.omniopd.teacher_prefix import Message, build_teacher_prefix_contexts
 from verl.experimental.omniopd.teacher_rollout import OmniOPDTeacherRolloutManager
 from verl.experimental.omniopd.verification import empty_verifier_metrics, load_omniopd_verifier, verify_omniopd_chunks
-from verl.workers.rollout.schemas import Message
 
 
 class OmniOPDRolloutResult(TypedDict):

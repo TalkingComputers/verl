@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from types import SimpleNamespace
+import asyncio
 
 import pytest
 
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.experimental.agent_loop.tool_parser import FunctionCall
-from verl.tools.schemas import ToolResponse
+from verl.experimental.agent_loop.tools.schemas import ToolResponse
+from verl.utils.tokenizer.continuous_token import ContinuousTokenBuilder, MergeResult
 from verl.workers.rollout.replica import TokenOutput
 
 
@@ -33,7 +34,7 @@ class PlainToolParser:
 
 
 class FakeServerManager:
-    async def generate(self, **kwargs) -> TokenOutput:
+    async def generate(self, **kwargs: object) -> TokenOutput:
         del kwargs
         return TokenOutput(token_ids=[42], extra_fields={})
 
@@ -129,7 +130,8 @@ def test_tool_agent_omniopd_capture_clips_spans_to_response_length() -> None:
 @pytest.mark.asyncio
 async def test_tool_agent_omniopd_generation_limit_does_not_reuse_stale_tool_calls() -> None:
     loop = make_loop()
-    loop.enable_continuous_token = False
+    loop.loop = asyncio.get_running_loop()
+    loop.continuous_token_builder = ContinuousTokenBuilder(tokenizer=None)
     loop.tool_parser = PlainToolParser()
     loop.tools = {}
     loop.server_manager = FakeServerManager()
@@ -152,22 +154,32 @@ async def test_tool_agent_omniopd_generation_limit_does_not_reuse_stale_tool_cal
 
 
 @pytest.mark.asyncio
-async def test_tool_agent_omniopd_continuous_limit_captures_tool_results() -> None:
+@pytest.mark.parametrize("removed", [0, 1])
+async def test_tool_agent_omniopd_continuous_limit_captures_tool_results(
+    monkeypatch: pytest.MonkeyPatch, removed: int
+) -> None:
     loop = make_loop()
-    loop.enable_continuous_token = True
+    loop.loop = asyncio.get_running_loop()
+    loop.continuous_token_builder = ContinuousTokenBuilder(tokenizer=None)
     loop.tool_schemas = []
-    loop.response_length = 4
+    loop.response_length = 4 - removed
 
-    async def fake_call_tool(tool_call, tools_kwargs, agent_data):
+    async def fake_call_tool(
+        tool_call: FunctionCall, tools_kwargs: dict[str, object], agent_data: AgentData
+    ) -> tuple[ToolResponse, None, dict[str, object]]:
         del tool_call, tools_kwargs, agent_data
         return ToolResponse(text="answer"), None, {}
 
-    async def fake_ct_merge_non_assistant_msg(*args, **kwargs):
+    def merge_context_tokens(*args: object, **kwargs: object) -> MergeResult:
         del args, kwargs
-        return SimpleNamespace(token_ids=[7, 8, 9, 10]), [1, 1, 0, 0], None
+        return MergeResult(
+            token_ids=[7, 8][: 2 - removed] + [9, 10],
+            appended_token_count=2,
+            removed_prefix_token_count=removed,
+        )
 
-    loop._call_tool = fake_call_tool
-    loop.ct_merge_non_assistant_msg = fake_ct_merge_non_assistant_msg
+    monkeypatch.setattr(loop, "_call_tool", fake_call_tool)
+    monkeypatch.setattr(loop.continuous_token_builder, "merge_context_tokens", merge_context_tokens)
     agent_data = make_agent_data()
     agent_data.prompt_ids = [7, 8]
     agent_data.response_mask = [1, 1]
@@ -184,13 +196,14 @@ async def test_tool_agent_omniopd_continuous_limit_captures_tool_results() -> No
     loop.finalize_omniopd_capture(agent_data)
 
     assert state is AgentState.TERMINATED
-    assert agent_data.response_mask == [1, 1, 0, 0]
+    assert agent_data.response_mask == [1] * (2 - removed) + [0, 0]
+    assert agent_data.extra_fields["omniopd_assistant_turn_spans"] == [
+        {"start_token": 0, "end_token": 2 - removed, "role": "assistant_tool_call"}
+    ]
     assert agent_data.extra_fields["omniopd_tool_result_messages"] == [
         [{"role": "tool", "content": "answer", "tool_call_id": "call_1"}]
     ]
-    assert agent_data.extra_fields["omniopd_response_role_mask"] == [
-        "assistant_tool_call",
-        "assistant_tool_call",
+    assert agent_data.extra_fields["omniopd_response_role_mask"] == ["assistant_tool_call"] * (2 - removed) + [
         "tool_response",
         "tool_response",
     ]

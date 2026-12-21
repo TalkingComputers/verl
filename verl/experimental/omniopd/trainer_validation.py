@@ -28,7 +28,7 @@ from verl.trainer.distillation.losses import (
     DistillationTeacherSignal,
     get_distillation_loss_settings,
 )
-from verl.utils.fs import copy, local_mkdir_safe, makedirs
+from verl.utils.misc.fs import copy, local_mkdir_safe, makedirs
 
 
 def is_omniopd_enabled(config: DictConfig) -> bool:
@@ -53,8 +53,9 @@ def validate_omniopd_trainer_config(
         raise ValueError("omniopd_chunk requires trainer.use_v1=True")
     if config.trainer.v1.trainer_mode != "sync":
         raise ValueError("omniopd_chunk requires trainer.v1.trainer_mode=sync")
-    if config.trainer.v1.sampler.max_off_policy_threshold > 1:
-        raise ValueError("omniopd_chunk requires trainer.v1.sampler.max_off_policy_threshold <= 1")
+    threshold = config.trainer.v1.sampler.max_off_policy_threshold
+    if type(threshold) is not int or threshold != 1:
+        raise ValueError("omniopd_chunk requires trainer.v1.sampler.max_off_policy_threshold=1")
     if config.actor_rollout_ref.actor.loss_agg_mode != loss_settings.required_loss_agg_mode:
         raise ValueError("omniopd_chunk requires actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-sum")
     if config.trainer.get("rollout_data_dir", None):

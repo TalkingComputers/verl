@@ -20,7 +20,7 @@ from transformers import PreTrainedTokenizerBase
 
 from verl.experimental.omniopd.chunking import OmniOPDChunk
 from verl.experimental.omniopd.teacher_metrics import OmniOPDTeacherMetrics, validate_teacher_continuation_batch
-from verl.experimental.omniopd.teacher_prefix import build_teacher_prefix_contexts
+from verl.experimental.omniopd.teacher_prefix import Message, build_teacher_prefix_contexts
 from verl.experimental.omniopd.teacher_provider import (
     DefaultVerlTeacherContinuationProvider,
     OmniOPDTeacherContinuationProvider,
@@ -28,7 +28,6 @@ from verl.experimental.omniopd.teacher_provider import (
     TeacherClientRouter,
     make_teacher_rollout_sampling_params,
 )
-from verl.workers.rollout.schemas import Message
 
 
 class OmniOPDTeacherRolloutManager:

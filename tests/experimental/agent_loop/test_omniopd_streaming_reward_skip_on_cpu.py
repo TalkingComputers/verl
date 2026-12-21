@@ -21,7 +21,9 @@ their validation metrics.
 """
 
 import pytest
+import torch
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput, AgentLoopWorker
 from verl.trainer.distillation import need_streaming_reward_score
@@ -62,7 +64,7 @@ def test_need_streaming_reward_score_accepts_distillation_node():
     assert need_streaming_reward_score(None) is True
 
 
-def make_output():
+def make_output() -> AgentLoopOutput:
     return AgentLoopOutput(
         prompt_ids=[10],
         response_ids=[20],
@@ -100,17 +102,19 @@ def make_tq_postprocess_worker(monkeypatch, need_score: bool):
     worker._compute_teacher_logprobs = fake_compute_teacher_logprobs
     worker._compute_multi_modal_inputs = lambda output, input_ids: None
 
-    def fake_position_ids(input_ids, attention_mask, multi_modal_inputs):
-        import torch
-
-        return torch.arange(input_ids.size(1)).unsqueeze(0)
+    def fake_position_ids(
+        input_ids: torch.Tensor, attention_mask: torch.Tensor, multi_modal_inputs: object
+    ) -> torch.Tensor:
+        return torch.arange(input_ids.size(1)).expand(1, 4, -1)
 
     worker._compute_position_ids = fake_position_ids
 
     put_calls = []
 
-    async def fake_kv_batch_put(keys, fields, tags, partition_id):
-        put_calls.append({"keys": keys, "partition_id": partition_id})
+    async def fake_kv_batch_put(
+        keys: list[str], fields: TensorDict, tags: list[dict[str, object]], partition_id: str
+    ) -> None:
+        put_calls.append({"keys": keys, "partition_id": partition_id, "fields": fields})
 
     monkeypatch.setattr(agent_loop_tq_module.tq, "async_kv_batch_put", fake_kv_batch_put)
     return worker, recorder, put_calls
@@ -126,11 +130,16 @@ def make_tq_postprocess_worker(monkeypatch, need_score: bool):
         (True, True, 1),
     ],
 )
-async def test_tq_postprocess_gates_streaming_reward(monkeypatch, need_score, validate, expect_score_calls):
+async def test_tq_postprocess_gates_streaming_reward(
+    monkeypatch: pytest.MonkeyPatch, need_score: bool, validate: bool, expect_score_calls: int
+) -> None:
     worker, recorder, put_calls = make_tq_postprocess_worker(monkeypatch, need_score)
+    output = make_output()
+    if not validate:
+        output.extra_fields["omniopd_response_role_mask"] = ["assistant_text"]
 
     await worker._agent_loop_postprocess(
-        make_output(),
+        output,
         validate,
         uid="prompt-0",
         session_id=0,
@@ -141,6 +150,9 @@ async def test_tq_postprocess_gates_streaming_reward(monkeypatch, need_score, va
     assert len(put_calls) == 1
     assert put_calls[0]["keys"] == ["prompt-0_0_0"]
     assert put_calls[0]["partition_id"] == ("val" if validate else "train")
+    fields = put_calls[0]["fields"]
+    assert fields["position_ids"].shape == (1, 4, 2)
+    assert ("omniopd_response_role_mask" in fields.keys()) is not validate
 
 
 def test_worker_init_derives_streaming_reward_attribute():

@@ -23,10 +23,10 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 from transformers import PreTrainedTokenizerBase
 
 from verl.experimental.omniopd.chunking import OmniOPDChunk
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 if TYPE_CHECKING:
-    from verl.workers.rollout.schemas import Message
+    from verl.experimental.omniopd.teacher_prefix import Message
 
 
 class OmniOPDScoringInput(TypedDict):

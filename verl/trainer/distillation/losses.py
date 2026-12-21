@@ -14,6 +14,7 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from typing import Any, Callable, Optional
 
 import torch
@@ -22,11 +23,12 @@ from tensordict import TensorDict
 
 from verl.base_config import BaseConfig
 from verl.experimental.omniopd.reference_kl import OMNIOPD_REFERENCE_KL_KEY
+from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
 
 DistillationLossFn = Callable[
     [
@@ -222,38 +224,77 @@ def compute_topk_loss(
     config: ActorConfig,
     distillation_config: DistillationConfig,
     data: TensorDict,
-    student_logits: torch.Tensor,
+    student_logits: Optional[torch.Tensor],
     data_format: str,
-) -> torch.Tensor:
+    student_topk_log_probs: Optional[torch.Tensor] = None,
+    quant_align_size: Optional[int] = None,
+    min_local_rows: Optional[int] = None,
+    cp_layout: str = "zigzag",
+    local_cp_size: Optional[int] = None,
+    pad_to_length_bucket: Optional[int] = None,
+) -> dict[str, torch.Tensor]:
     """Compute the topk loss in logit processor.
+
+    ``quant_align_size``, ``pad_to_length_bucket``, ``cp_layout`` and ``local_cp_size`` are how the Megatron
+    engine packed the student's inputs (low-precision alignment, static bucket padding, CP row layout,
+    dynamic CP group size); the Megatron loss packs the teacher tensors with them.
 
     Returns:
     - distillation_losses: (bsz, seqlen/cp_size)
     - student_mass: (bsz, seqlen/cp_size)
     - teacher_mass: (bsz, seqlen/cp_size)
     """
+    loss_mode = distillation_config.distillation_loss.loss_mode
     match config.strategy:
         # VeOmni uses FSDP2 internally, so its loss computation is identical to FSDP.
-        case "fsdp" | "veomni":
+        case "fsdp" | "veomni" | "fsdp2":
             import verl.trainer.distillation.fsdp.losses as fsdp_losses
 
-            distillation_loss_fn = fsdp_losses.compute_forward_kl_topk
+            loss_functions = {
+                "forward_kl_topk": fsdp_losses.compute_forward_kl_topk,
+                "forward_kl_topk_tail": partial(fsdp_losses.compute_forward_kl_topk, include_tail=True),
+            }
         case "megatron":
             import verl.trainer.distillation.megatron.losses as megatron_losses
 
-            distillation_loss_fn = megatron_losses.compute_forward_kl_topk
+            loss_functions = {
+                "forward_kl_topk": megatron_losses.compute_forward_kl_topk,
+                "forward_kl_topk_tail": partial(megatron_losses.compute_forward_kl_topk, include_tail=True),
+            }
         case _:
             raise NotImplementedError(f"Unsupported strategy: {config.strategy=}")
+    backend_kwargs = {}
+    if config.strategy == "megatron":
+        backend_kwargs = {
+            "quant_align_size": quant_align_size,
+            "pad_to_length_bucket": pad_to_length_bucket,
+            "cp_layout": cp_layout,
+            "local_cp_size": local_cp_size,
+        }
+        if min_local_rows is not None:
+            backend_kwargs["min_local_rows"] = min_local_rows
 
+    if loss_mode not in loss_functions:
+        raise NotImplementedError(f"Unsupported top-k distillation loss mode: {loss_mode}")
+    distillation_loss_fn = loss_functions[loss_mode]
+
+    student_kwargs = {}
+    if student_topk_log_probs is not None:
+        student_kwargs["student_topk_log_probs"] = student_topk_log_probs
     outputs = distillation_loss_fn(
         student_logits=student_logits,
         teacher_topk_log_probs=data["teacher_logprobs"],
         teacher_topk_ids=data["teacher_ids"],
         config=distillation_config,
         data_format=data_format,
+        **student_kwargs,
+        **backend_kwargs,
     )
 
-    expected_shape = student_logits.shape[:2]
+    student_values = student_logits if student_logits is not None else student_topk_log_probs
+    if student_values is None:
+        raise ValueError("Either student_logits or student_topk_log_probs must be provided")
+    expected_shape = student_values.shape[:2]
     for k, v in outputs.items():
         assert v.shape == expected_shape, f"Expected shape {expected_shape}, but got {v.shape} for {k=}."
 
@@ -262,13 +303,19 @@ def compute_topk_loss(
 
 def distillation_ppo_loss(
     config: ActorConfig,
-    distillation_config: Optional[DistillationConfig],
-    model_output: dict = None,
-    data: TensorDict = None,
-    dp_group=None,
-    student_logits: torch.Tensor = None,
+    distillation_config: DistillationConfig,
+    model_output: dict[str, torch.Tensor] | None = None,
+    data: TensorDict | None = None,
+    dp_group: torch.distributed.ProcessGroup | None = None,
+    student_logits: torch.Tensor | None = None,
+    student_topk_log_probs: torch.Tensor | None = None,
     data_format: str = "thd",
-):
+    quant_align_size: Optional[int] = None,
+    min_local_rows: Optional[int] = None,
+    cp_layout: str = "zigzag",
+    local_cp_size: Optional[int] = None,
+    pad_to_length_bucket: Optional[int] = None,
+) -> dict[str, torch.Tensor] | tuple[torch.Tensor, dict[str, Any]]:
     """Loss function used both for distillation logits processors and final policy loss.
     - student_logits is not None, compute the configured logits-processor loss.
     - student_logits is None, compute final policy loss.
@@ -292,40 +339,53 @@ def distillation_ppo_loss(
           - teacher_ids: (bsz, seqlen, topk)
         student_logits: (bsz, seqlen/cp_size, vocab_size/tp_size).
         data_format: "thd" or "bshd", models not support THD format, e.g GPT-OSS, Qwen3.5
+        quant_align_size, pad_to_length_bucket, cp_layout, local_cp_size: how the Megatron engine packed
+            the student inputs, see ``compute_topk_loss``.
 
     Returns:
     - student_logits is not None, return the distillation loss tensor (bsz, seqlen/cp_size).
     - student_logits is None, return the final policy loss scalar and metrics.
     """
 
-    loss_settings = get_distillation_loss_settings(distillation_config.distillation_loss.loss_mode)
+    if data is None:
+        raise ValueError("Distillation requires a micro batch")
+    distillation_loss_config = distillation_config.distillation_loss
 
     # Called as logits processor
-    if student_logits is not None:
+    if student_logits is not None or student_topk_log_probs is not None:
+        loss_settings = get_distillation_loss_settings(distillation_loss_config.loss_mode)
         if loss_settings.logits_mode == DistillationLogitsMode.REFERENCE_KL:
             raise ValueError("omniopd_chunk requires colocated reference KL loss wrapper")
-        return compute_topk_loss(config, distillation_config, data, student_logits, data_format)
+        return compute_topk_loss(
+            config,
+            distillation_config,
+            data,
+            student_logits,
+            data_format,
+            student_topk_log_probs=student_topk_log_probs,
+            quant_align_size=quant_align_size,
+            min_local_rows=min_local_rows,
+            pad_to_length_bucket=pad_to_length_bucket,
+            cp_layout=cp_layout,
+            local_cp_size=local_cp_size,
+        )
 
     # Called as final policy loss
-    distillation_loss_config = distillation_config.distillation_loss
+    if model_output is None:
+        raise ValueError("Distillation policy loss requires model output")
     distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, data)
-    if (
-        loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION
-        and not distillation_loss_config.use_task_rewards
-    ):
+    if not distillation_loss_config.use_task_rewards and not distillation_loss_config.use_policy_gradient:
         distill_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
         return distill_loss, distill_metrics
 
     policy_loss, policy_metrics = ppo_loss(config, model_output, data, dp_group)
-    if not distillation_loss_config.use_task_rewards:
-        policy_loss = 0.0
 
     # Combine distillation with policy loss
     policy_metrics.update(distill_metrics)
-    distillation_loss_coef = (
-        distillation_loss_config.distillation_loss_coef if distillation_loss_config.use_task_rewards else 1.0
-    )
-    policy_loss += distill_loss * distillation_loss_coef
+    if distillation_loss_config.use_task_rewards:
+        policy_loss += distill_loss * distillation_loss_config.distillation_loss_coef
+    else:
+        policy_loss = distill_loss
     policy_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
 
     return policy_loss, policy_metrics
@@ -370,11 +430,21 @@ def distillation_loss(
             max=loss_config.loss_max_clamp,
         )
 
+    # global batch info for loss aggregation
+    if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+        batch_info = {"dp_size": data["dp_size"], "global_batch_size": data["global_batch_size"]}
+    else:
+        batch_info = config.global_batch_info
+        batch_info["dp_size"] = data["dp_size"]
+        batch_info["batch_num_tokens"] = data["batch_num_tokens"]
+        batch_info["global_batch_size"] = data["global_batch_size"]
+        batch_info["loss_scale_factor"] = config.loss_scale_factor
+
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by
         # https://thinkingmachines.ai/blog/on-policy-distillation/.
         policy_loss_fn = get_policy_loss_fn(loss_config.policy_loss_mode)
-        for k, v in config.global_batch_info.items():
+        for k, v in batch_info.items():
             loss_config.global_batch_info[k] = v
         log_prob = no_padding_2_padding(model_output["log_probs"], data)
         old_log_prob = data["old_log_probs"]
@@ -398,9 +468,6 @@ def distillation_loss(
         # Directly backpropagate distillation loss as a supervised loss, as in https://arxiv.org/abs/2306.13649.
         if response_mask.is_nested:
             response_mask = response_mask.to_padded_tensor(False)
-        batch_info = config.global_batch_info
-        if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
-            batch_info = {"dp_size": data["dp_size"], "global_batch_size": data["global_batch_size"]}
         distillation_loss = agg_loss(
             loss_mat=distillation_losses,
             loss_mask=response_mask,
@@ -413,7 +480,7 @@ def distillation_loss(
 
 @register_distillation_loss(
     DistillationLossSettings(
-        names=["forward_kl_topk"],
+        names=["forward_kl_topk", "forward_kl_topk_tail"],
         teacher_signal=DistillationTeacherSignal.TOPK_LOGPROBS,
         logits_mode=DistillationLogitsMode.TOPK_LOGPROBS,
     )
@@ -436,9 +503,31 @@ def compute_forward_kl_topk(
     teacher_mass = no_padding_2_padding(model_output["teacher_mass"], data)
     overlap_count = model_output.get("overlap_count")
     overlap_token_advantage = model_output.get("overlap_token_advantage")
+    tail_loss = model_output.get("tail_loss")
+    loss_mode = distillation_config.distillation_loss.loss_mode
     if overlap_count is not None and overlap_token_advantage is not None:
         overlap_count = no_padding_2_padding(overlap_count, data)
         overlap_token_advantage = no_padding_2_padding(overlap_token_advantage, data)
+    if tail_loss is not None:
+        tail_loss = no_padding_2_padding(tail_loss, data)
+    elif loss_mode == "forward_kl_topk_tail":
+        # Non-fused FSDP/Megatron paths return tail_loss and take the branch above.
+        # A fused top-k engine may return only the truncated loss and probability
+        # masses, so this fallback adds the missing tail term without changing the
+        # teacher payload or materializing full logits. Its student_mass must be
+        # differentiable; metric-only masses cannot carry the tail gradient and
+        # are rejected by the guard below.
+        if torch.is_grad_enabled() and distillation_losses.requires_grad and not student_mass.requires_grad:
+            raise RuntimeError(
+                "forward_kl_topk_tail requires differentiable student_mass from the fused engine; "
+                "disable fused kernels or update the fused top-k kernel to preserve its mass gradient."
+            )
+        tail_loss = compute_tail_bucket_kl(
+            student_topk_mass=student_mass,
+            teacher_topk_mass=teacher_mass,
+            tail_mass_eps=distillation_config.distillation_loss.tail_mass_eps,
+        )
+        distillation_losses = distillation_losses + tail_loss
     if data["response_mask"].is_nested:
         response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
     else:
@@ -476,8 +565,22 @@ def compute_forward_kl_topk(
         **overlap_metrics,
     }
 
-    # Due to use of top-k, student and teacher distributions don't sum to 1 -> divergences can be negative.
-    distillation_losses = distillation_losses.clamp_min(0.0)
+    if tail_loss is not None:
+        valid_tail_loss = tail_loss[response_mask_bool]
+        valid_topk_loss = (distillation_losses - tail_loss)[response_mask_bool]
+        distillation_metrics.update(
+            {
+                "distillation/topk_loss": valid_topk_loss.mean().item(),
+                "distillation/tail_loss": valid_tail_loss.mean().item(),
+                "distillation/teacher_tail_mass": (1.0 - teacher_mass).clamp_min(0.0).mean().item(),
+                "distillation/student_tail_mass": (1.0 - student_mass).clamp_min(0.0).mean().item(),
+            }
+        )
+
+    # The existing truncated objective can be negative because its top-k masses
+    # are not normalized. Tail-aware KL is already a valid coarse-grained KL.
+    if loss_mode == "forward_kl_topk":
+        distillation_losses = distillation_losses.clamp_min(0.0)
 
     return distillation_losses, distillation_metrics
 

@@ -100,7 +100,7 @@ def make_distillation_config(
         nnodes=nnodes,
         teacher_models={"teacher_model": teacher_model or make_teacher_model()},
         distillation_loss=distillation_loss
-        or DistillationLossConfig(loss_mode=loss_mode, use_policy_gradient=loss_mode != "omniopd_chunk"),
+        or DistillationLossConfig(loss_mode=loss_mode, use_policy_gradient=loss_mode in ("k1", "kl")),
         omniopd=omniopd or make_omniopd_config(),
     )
 
@@ -110,6 +110,7 @@ def test_distillation_settings_stay_single_source_in_losses() -> None:
     estimator_settings = get_distillation_loss_settings("k3")
     omniopd_settings = get_distillation_loss_settings("omniopd_chunk")
 
+    assert get_distillation_loss_settings("forward_kl_topk_tail") is topk_settings
     assert topk_settings.teacher_signal is DistillationTeacherSignal.TOPK_LOGPROBS
     assert topk_settings.logits_mode is DistillationLogitsMode.TOPK_LOGPROBS
     assert topk_settings.use_topk is True
@@ -128,6 +129,7 @@ def test_distillation_settings_stay_single_source_in_losses() -> None:
 
 def test_distillation_callable_registry_stays_in_losses() -> None:
     assert get_distillation_loss_fn("forward_kl_topk") is DISTILLATION_LOSS_REGISTRY["forward_kl_topk"]
+    assert get_distillation_loss_fn("forward_kl_topk_tail") is DISTILLATION_LOSS_REGISTRY["forward_kl_topk"]
     assert get_distillation_loss_fn("k3") is DISTILLATION_LOSS_REGISTRY["k3"]
     assert get_distillation_loss_fn("omniopd_chunk") is DISTILLATION_LOSS_REGISTRY["omniopd_chunk"]
 
@@ -149,7 +151,8 @@ def test_distillation_callable_registration_stores_settings_once() -> None:
     assert DISTILLATION_SETTINGS_REGISTRY[name] is settings
 
 
-def test_need_agent_loop_teacher_logprobs_false_for_rollout_verification() -> None:
+@pytest.mark.parametrize("topk_mode", ["forward_kl_topk", "forward_kl_topk_tail"])
+def test_need_agent_loop_teacher_logprobs_false_for_rollout_verification(topk_mode: str) -> None:
     sample_config = DistillationConfig(
         enabled=True,
         n_gpus_per_node=1,
@@ -162,7 +165,7 @@ def test_need_agent_loop_teacher_logprobs_false_for_rollout_verification() -> No
         n_gpus_per_node=1,
         nnodes=1,
         teacher_models={"teacher_model": make_teacher_model()},
-        distillation_loss=DistillationLossConfig(loss_mode="forward_kl_topk", use_policy_gradient=False, topk=4),
+        distillation_loss=DistillationLossConfig(loss_mode=topk_mode, log_prob_min_clamp=None, topk=4),
     )
     omniopd_config = make_distillation_config()
 
@@ -237,7 +240,9 @@ def test_omniopd_config_rejects_policy_gradient() -> None:
         ValueError,
         match="omniopd_chunk requires distillation.distillation_loss.use_policy_gradient=False",
     ):
-        make_distillation_config(distillation_loss=DistillationLossConfig(loss_mode="omniopd_chunk"))
+        make_distillation_config(
+            distillation_loss=DistillationLossConfig(loss_mode="omniopd_chunk", use_policy_gradient=True)
+        )
 
 
 def test_omniopd_config_rejects_negative_reference_kl_coef() -> None:

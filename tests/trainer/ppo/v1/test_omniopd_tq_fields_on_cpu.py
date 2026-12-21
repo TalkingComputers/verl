@@ -14,11 +14,13 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
-from omegaconf import OmegaConf
-from tensordict import NonTensorData
+from omegaconf import DictConfig, OmegaConf
+from tensordict import NonTensorData, TensorDict
+from transfer_queue import KVBatchMeta
 
 from verl.experimental.omniopd import tq_payload as tq_payload_module
 from verl.experimental.omniopd import trainer_branch as trainer_branch_module
@@ -46,7 +48,7 @@ from verl.experimental.omniopd.trainer_validation import (
 )
 from verl.trainer.distillation.losses import get_distillation_loss_settings
 from verl.trainer.ppo.v1 import trainer_base as trainer_base_module
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 
 class FakeBuilder:
@@ -272,8 +274,10 @@ def test_compute_omniopd_fields_keeps_extra_info_and_agent_name_optional(monkeyp
     captured_put = {}
 
     def kv_batch_get(keys, partition_id, select_fields=None):
-        if select_fields in (["extra_info"], ["agent_name"]):
+        if select_fields == ["extra_info"]:
             raise KeyError(select_fields[0])
+        if select_fields == ["agent_name"]:
+            raise ValueError("Field agent_name not found")
         if "extra_info" in select_fields or "agent_name" in select_fields:
             raise AssertionError("optional metadata must not be part of the required TQ read")
         return tq_data.select(*select_fields)
@@ -364,6 +368,7 @@ def make_tq_capture_worker(monkeypatch, capture_enabled):
                     "temperature": 1.0,
                     "top_p": 1.0,
                     "top_k": -1,
+                    "topk_log_probs": 0,
                     "calculate_log_probs": False,
                     "val_kwargs": {"top_p": 1.0, "top_k": -1, "temperature": 0.0},
                     "agent": {"default_agent_loop": "tool_agent"},
@@ -474,7 +479,7 @@ def test_omniopd_audited_ratio_uses_valid_response_tokens():
     assert metrics["omniopd/audited_token_ratio"] == 1.0
 
 
-def test_omniopd_fit_records_standard_and_omniopd_metrics(monkeypatch):
+def test_omniopd_fit_records_standard_and_omniopd_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
     class MinimalPPOTrainer(trainer_base_module.PPOTrainer):
         def on_sample_end(self):
             pass
@@ -483,125 +488,35 @@ def test_omniopd_fit_records_standard_and_omniopd_metrics(monkeypatch):
             pass
 
     trainer = MinimalPPOTrainer.__new__(MinimalPPOTrainer)
-    trainer.global_steps = 0
-    trainer.total_training_steps = 1
-    trainer.train_dataloader = [object()]
+    trainer.global_steps = 2
+    trainer.total_training_steps = 3
+    trainer.steps_per_epoch = None
+    trainer._resume_checkpoint_dir = "/resume/global_step_2"
     trainer.config = OmegaConf.create(
         {
             "global_profiler": {"steps": None},
+            "actor_rollout_ref": {"model": {}, "rollout": {}},
+            "distillation": {"distillation_loss": {"use_task_rewards": False}},
             "trainer": {
                 "project_name": "test",
                 "experiment_name": "test",
                 "logger": "console",
                 "val_before_train": False,
                 "total_epochs": 1,
-                "save_freq": -1,
+                "save_freq": 1,
                 "test_freq": -1,
                 "rollout_data_dir": None,
             },
         }
     )
     trainer.omniopd_rollout_builder = object()
-    trainer.logger = SimpleNamespace(log=lambda data, step: None)
-    trainer.parameter_sync_step = 1
-
-    batch = SimpleNamespace(keys=["key"], partition_id="train", tags=[])
-    calls = []
-
-    trainer.on_train_begin = lambda: None
-    trainer.on_step_begin = lambda: None
-    trainer.on_step_end = lambda: None
-    trainer._start_profiling = lambda: None
-    trainer._stop_profiling = lambda: None
-    trainer._shutdown_dump_executor = lambda: None
-    trainer._close_omniopd_async_runner = lambda: None
-    trainer.step = lambda metrics, timing_raw: batch
-
-    def compute_standard_metrics(batch, metrics, timing_raw, global_steps, epoch):
-        calls.append("standard")
-        metrics["standard_metric"] = True
-
-    def compute_omniopd_metrics(batch, metrics, global_steps, epoch):
-        calls.append("omniopd")
-        metrics["omniopd_metric"] = True
-
-    trainer._compute_metrics = compute_standard_metrics
-    monkeypatch.setattr(trainer_base_module, "compute_omniopd_metrics", compute_omniopd_metrics)
-    monkeypatch.setattr(trainer_base_module.tq, "kv_clear", lambda keys, partition_id: None)
-    monkeypatch.setattr(trainer_base_module, "Tracking", lambda **kwargs: trainer.logger)
-    monkeypatch.setattr(
-        trainer_base_module,
-        "ValidationGenerationsLogger",
-        lambda **kwargs: SimpleNamespace(),
-    )
-
-    trainer.fit(agent_loop_manager=None)
-
-    assert calls == ["standard", "omniopd"]
-
-
-def test_omniopd_step_allows_missing_teacher_key_for_external_provider(monkeypatch):
-    class MinimalPPOTrainer(trainer_base_module.PPOTrainer):
-        def on_sample_end(self):
-            pass
-
-        def on_step_end(self):
-            pass
-
-    trainer = MinimalPPOTrainer.__new__(MinimalPPOTrainer)
-    trainer.global_steps = 1
-    trainer.config = OmegaConf.create(
-        {
-            "data": {"train_batch_size": 1},
-            "actor_rollout_ref": {"rollout": {"temperature": 1.0}},
-            "distillation": {
-                "distillation_loss": {"use_task_rewards": False},
-            },
-        }
-    )
-    trainer.omniopd_rollout_builder = object()
-    trainer.omniopd_async_runner = object()
-    trainer._add_batch_to_generate = lambda: None
-    trainer.on_sample_begin = lambda: None
-    trainer.on_sample_end = lambda: None
-    batch = SimpleNamespace(extra_info={}, keys=["sample"], partition_id="train", tags=[])
-    trainer.replay_buffer = SimpleNamespace(sample=lambda **kwargs: (batch, {}))
-    captured = {}
-
-    def run_omniopd_after_sample(**kwargs):
-        captured.update(kwargs)
-        return kwargs["batch"]
-
-    monkeypatch.setattr(trainer_base_module, "run_omniopd_after_sample", run_omniopd_after_sample)
-
-    result = trainer_base_module.PPOTrainer.step(trainer, metrics={}, timing_raw={})
-
-    assert result is batch
-    assert captured["teacher_key"] is None
-    assert captured["required_metadata_keys"] == ("data_source", "raw_prompt")
-
-
-def test_omniopd_metrics_skip_reward_fields_without_task_rewards(monkeypatch):
-    class MinimalPPOTrainer(trainer_base_module.PPOTrainer):
-        def on_sample_end(self):
-            pass
-
-        def on_step_end(self):
-            pass
-
-    trainer = MinimalPPOTrainer.__new__(MinimalPPOTrainer)
-    trainer.omniopd_rollout_builder = object()
-    trainer.config = OmegaConf.create(
-        {
-            "distillation": {"distillation_loss": {"use_task_rewards": False}},
-            "actor_rollout_ref": {"model": {}},
-        }
-    )
+    runner = MagicMock(spec=OmniOPDAsyncRunner)
+    trainer.omniopd_async_runner = runner
     trainer.use_critic = True
     trainer.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 1)
-    trainer.parameter_sync_step = 1
-    batch = SimpleNamespace(
-        keys=["sample_0", "sample_1"],
+    trainer._rollout_moe_lb_metrics_accumulator = trainer_base_module.RolloutMoELoadBalanceMetricsAccumulator()
+    batch = KVBatchMeta(
+        keys=["sample_0_0", "sample_1_0"],
         partition_id="train",
         tags=[
             {"min_global_steps": 2, "max_global_steps": 2},
@@ -615,32 +530,108 @@ def test_omniopd_metrics_skip_reward_fields_without_task_rewards(monkeypatch):
                 "responses": torch.tensor([7, 8]),
                 "response_mask": torch.tensor([1, 1]),
                 "num_turns": torch.tensor(1),
+                "entropy": torch.tensor([0.1, 0.2]),
+                "omniopd_chunk_ids": torch.tensor([0, 0]),
+                "omniopd_chunk_targets": torch.tensor([0.25]),
+                "omniopd_audited_mask": torch.tensor([True, True]),
             },
             {
                 "prompts": torch.tensor([12]),
                 "responses": torch.tensor([9]),
                 "response_mask": torch.tensor([1]),
                 "num_turns": torch.tensor(2),
+                "entropy": torch.tensor([0.3]),
+                "omniopd_chunk_ids": torch.tensor([0, -1]),
+                "omniopd_chunk_targets": torch.tensor([0.75]),
+                "omniopd_audited_mask": torch.tensor([True, False]),
             },
         ]
     )
     forbidden_fields = {"values", "advantages", "returns", "rm_scores", "token_level_rewards"}
+    clear = MagicMock()
 
-    def kv_batch_get(keys, partition_id, select_fields=None):
+    def kv_batch_get(keys: list[str], partition_id: str, select_fields: list[str]) -> TensorDict:
+        clear.assert_not_called()
         assert keys == batch.keys
         assert partition_id == batch.partition_id
         assert not forbidden_fields.intersection(select_fields)
         return tq_data.select(*select_fields)
 
+    def save_checkpoint() -> None:
+        clear.assert_called_once_with(keys=batch.keys, partition_id=batch.partition_id)
+
+    streaming_dataloader = MagicMock()
+    streaming_dataloader.load_checkpoint.remote.return_value = {"resume_metric": 1}
+    trainer._start_profiling = MagicMock()
+    trainer._stop_profiling = MagicMock()
+    trainer._shutdown_dump_executor = MagicMock()
+    trainer._save_checkpoint = MagicMock(side_effect=save_checkpoint)
+    trainer.step = MagicMock(return_value=batch)
+    logger = MagicMock()
+    monkeypatch.setattr(trainer_base_module, "Tracking", MagicMock(return_value=logger))
+    monkeypatch.setattr(trainer_base_module, "ValidationGenerationsLogger", MagicMock())
+    monkeypatch.setattr(trainer_base_module, "DapoFilteredRewardTableLogger", MagicMock())
+    monkeypatch.setattr(trainer_base_module, "SkipManager", MagicMock())
+    monkeypatch.setattr(trainer_base_module.ray, "get", lambda value: value)
     monkeypatch.setattr(trainer_base_module.tq, "kv_batch_get", kv_batch_get)
-    metrics = {}
+    monkeypatch.setattr(trainer_base_module.tq, "kv_clear", clear)
 
-    trainer._compute_metrics(batch, metrics, {"step": 2.0, "update_actor": 1.0}, global_steps=3, epoch=0)
+    trainer.fit(streaming_dataloader=streaming_dataloader)
 
+    streaming_dataloader.load_checkpoint.remote.assert_called_once_with("/resume/global_step_2", 3)
+    trainer._save_checkpoint.assert_called_once_with()
+    runner.close.assert_called_once_with()
+    metrics = logger.log.call_args.kwargs["data"]
+    assert metrics["resume_metric"] == 1
+    assert metrics["training/global_step"] == 3
+    assert "training/epoch" not in metrics
+    assert metrics["training/omniopd_target_mean"] == 0.5
+    assert metrics["training/omniopd_audited_token_ratio"] == 1.0
     assert "critic/advantages/mean" not in metrics
     assert metrics["perf/total_num_tokens"] == 6
     assert metrics["training/num_turns/mean"] == 1.5
     assert metrics["training/off_policy/trajectory_spans/mean"] == 1.0
+
+
+def test_omniopd_step_allows_missing_teacher_key_for_external_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    class MinimalPPOTrainer(trainer_base_module.PPOTrainer):
+        def on_sample_end(self):
+            pass
+
+        def on_step_end(self):
+            pass
+
+    trainer = MinimalPPOTrainer.__new__(MinimalPPOTrainer)
+    trainer.global_steps = 1
+    trainer.parameter_sync_step = 1
+    trainer.config = OmegaConf.create(
+        {
+            "data": {"train_batch_size": 1},
+            "actor_rollout_ref": {"rollout": {"temperature": 1.0}},
+            "distillation": {
+                "distillation_loss": {"use_task_rewards": False},
+            },
+        }
+    )
+    trainer.omniopd_rollout_builder = object()
+    trainer.omniopd_async_runner = MagicMock(spec=OmniOPDAsyncRunner)
+    batch = KVBatchMeta(keys=["sample_0_0"], partition_id="train", tags=[{"global_steps": 1}])
+    trainer.streaming_dataloader = MagicMock()
+    trainer.streaming_dataloader.sample.remote.return_value = (batch, {"evictions": 2}, 1)
+    after_sample = MagicMock(return_value=batch)
+    monkeypatch.setattr(trainer_base_module.ray, "get", lambda value: value)
+    monkeypatch.setattr(trainer_base_module, "run_omniopd_after_sample", after_sample)
+
+    metrics: dict[str, object] = {}
+    result = trainer.step(metrics=metrics, timing_raw={})
+
+    trainer.streaming_dataloader.sample.remote.assert_called_once_with(1, 1, "train", None)
+    assert result.keys == batch.keys
+    assert result.tags == batch.tags
+    assert metrics["evictions"] == 2
+    assert batch.extra_info["temperature"] == 1.0
+    assert after_sample.call_args.kwargs["teacher_key"] is None
+    assert after_sample.call_args.kwargs["required_metadata_keys"] == ("data_source", "raw_prompt")
 
 
 def test_standard_actor_ref_config_counts_as_initial_reference_policy():
@@ -744,7 +735,7 @@ def test_task5_branch_reaches_actor_update_after_omniopd_tensors(monkeypatch):
     assert trainer.actor_update_called
 
 
-def make_omniopd_trainer_config(strategy: str = "fsdp", use_fused_kernels: bool = False) -> OmegaConf:
+def make_omniopd_trainer_config(strategy: str = "fsdp", use_fused_kernels: bool = False) -> DictConfig:
     return OmegaConf.create(
         {
             "trainer": {
@@ -761,7 +752,7 @@ def make_omniopd_trainer_config(strategy: str = "fsdp", use_fused_kernels: bool 
     )
 
 
-def validate_omniopd(config: OmegaConf) -> None:
+def validate_omniopd(config: DictConfig) -> None:
     validate_omniopd_trainer_config(
         config=config,
         loss_settings=get_distillation_loss_settings("omniopd_chunk"),
@@ -770,6 +761,14 @@ def validate_omniopd(config: OmegaConf) -> None:
         actor_dp_size=1,
         required_batch_multiple=1,
     )
+
+
+@pytest.mark.parametrize("threshold", [None, 0, 2])
+def test_omniopd_requires_strict_sampler_threshold(threshold: int | None) -> None:
+    config = make_omniopd_trainer_config()
+    config.trainer.v1.sampler.max_off_policy_threshold = threshold
+    with pytest.raises(ValueError, match="max_off_policy_threshold=1"):
+        validate_omniopd(config)
 
 
 def test_reference_identity_probe_validates_reference_fingerprint_on_resume():

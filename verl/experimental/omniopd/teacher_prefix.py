@@ -21,17 +21,25 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from pydantic import BaseModel
 from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
+from verl.experimental.agent_loop.tools.schemas import OpenAIFunctionToolCall, ToolResponse
 from verl.experimental.omniopd.chunking import OmniOPDChunk
 from verl.experimental.omniopd.scoring_text import prepare_omniopd_scoring_text
 from verl.utils.tokenizer.chat_template import apply_chat_template
 from verl.utils.tokenizer.tokenizer import hf_processor, hf_tokenizer, normalize_token_ids
-from verl.workers.rollout.schemas import Message
 
 if TYPE_CHECKING:
     from verl.workers.config import DistillationTeacherModelConfig
     from verl.workers.rollout.llm_server import LLMServerClient
+
+
+class Message(BaseModel):
+    role: str
+    content: str | dict[str, object] | list[dict[str, object]] | ToolResponse
+    tool_calls: list[OpenAIFunctionToolCall] | None = None
+    tool_call_id: str | None = None
 
 
 @dataclass(frozen=True)

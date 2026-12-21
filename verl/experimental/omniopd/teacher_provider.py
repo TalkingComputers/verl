@@ -39,7 +39,7 @@ from verl.experimental.omniopd.teacher_prefix import (
     OmniOPDTeacherRuntimeCache,
     render_teacher_prefix_ids,
 )
-from verl.utils.import_utils import load_extern_object
+from verl.utils.misc.import_utils import load_extern_object
 
 if TYPE_CHECKING:
     from verl.workers.config import DistillationTeacherModelConfig

@@ -32,6 +32,7 @@ from verl.experimental.omniopd.teacher_metrics import (
 from verl.experimental.omniopd.teacher_provider import (
     OmniOPDTeacherContinuationBatch,
     OmniOPDTeacherContinuationRequest,
+    gather_teacher_tasks,
 )
 
 if TYPE_CHECKING:
@@ -295,7 +296,7 @@ class AnthropicTeacherContinuationProvider:
 
         async def generate_rollout(params: TeacherParams, primer: asyncio.Task[Rollout] | None = None) -> Rollout:
             if primer is not None:
-                await primer
+                await asyncio.shield(primer)
             try:
                 return await self.generate_one_rollout(semaphore, params, request, failed)
             except BaseException:
@@ -310,14 +311,7 @@ class AnthropicTeacherContinuationProvider:
                 asyncio.create_task(generate_rollout(params, primer))
                 for rollout_index in range(1, request.rollout_count)
             )
-        try:
-            gathered = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        gathered = await gather_teacher_tasks(tasks, failed)
 
         texts: list[list[str]] = []
         generated_token_counts: list[list[int]] = []

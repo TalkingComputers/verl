@@ -32,6 +32,7 @@ from verl.experimental.omniopd.teacher_metrics import (
     merge_teacher_metrics,
 )
 from verl.experimental.omniopd.teacher_prefix import Message
+from verl.experimental.omniopd.teacher_provider import gather_teacher_tasks
 from verl.experimental.omniopd.verification import OmniOPDVerifierMetrics, empty_verifier_metrics
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
@@ -274,14 +275,7 @@ async def build_omniopd_tensors_for_batch(
         )
 
     tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
-    try:
-        gathered_results = await asyncio.gather(*tasks)
-    except BaseException:
-        batch_failed.set()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    gathered_results = await gather_teacher_tasks(tasks, batch_failed)
     if hasattr(builder, "omniopd_config"):
         max_chunks = int(builder.omniopd_config.chunking.max_chunks)
     else:

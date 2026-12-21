@@ -22,7 +22,7 @@ import time
 from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, AbstractSet, Any, AsyncIterator, NotRequired, Optional, Protocol, TypedDict
+from typing import TYPE_CHECKING, AbstractSet, Any, AsyncIterator, NotRequired, Optional, Protocol, TypedDict, TypeVar
 from uuid import uuid4
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase
@@ -48,6 +48,35 @@ from verl.utils.tokenizer.tokenizer import build_multimodal_processor_inputs, no
 if TYPE_CHECKING:
     from verl.workers.config import DistillationTeacherModelConfig
     from verl.workers.rollout.llm_server import LLMServerClient
+
+
+TeacherResult = TypeVar("TeacherResult")
+
+
+async def gather_teacher_tasks(
+    tasks: Sequence[asyncio.Task[TeacherResult]], failed: asyncio.Event | None = None
+) -> list[TeacherResult]:
+    if not tasks:
+        return []
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            if not task.cancelled() and task.exception() is not None:
+                task.result()
+        return [task.result() for task in tasks]
+    except BaseException:
+        if failed is not None:
+            failed.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        drain = asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            await drain
+            raise
+        raise
 
 
 @dataclass(frozen=True)
@@ -414,14 +443,7 @@ class DefaultVerlTeacherContinuationProvider:
             for chunk_index, (prefix_ids, video_features) in enumerate(prefixes)
             for rollout_index in range(request.rollout_count)
         ]
-        try:
-            gathered = await asyncio.gather(*tasks)
-        except Exception:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        gathered = await gather_teacher_tasks(tasks, request.batch_failed)
 
         generated_ids_by_chunk: list[list[list[int]]] = [
             [[] for rollout_index in range(request.rollout_count)] for chunk_index in prefixes

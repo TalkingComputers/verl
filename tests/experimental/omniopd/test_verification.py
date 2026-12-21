@@ -28,6 +28,7 @@ from verl.experimental.omniopd.teacher_prefix import OmniOPDTeacherPrefixContext
 from verl.experimental.omniopd.teacher_provider import (
     OmniOPDTeacherContinuationProvider,
     OmniOPDTeacherContinuationRequest,
+    gather_teacher_tasks,
 )
 from verl.experimental.omniopd.verification import (
     OmniOPDScoringInput,
@@ -573,6 +574,45 @@ async def test_anthropic_stops_queued_requests_from_other_rows(anthropic_teacher
     assert failed.is_set()
     create.assert_awaited_once()
     await teacher.generate_batch(anthropic_request())
+    assert create.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_refusal_survives_cross_row_cancellation_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    teacher, create = make_anthropic_teacher(monkeypatch, 2)
+    failed = asyncio.Event()
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+    request = anthropic_request()
+    request = replace(request, prefix_contexts=request.prefix_contexts * 2, batch_failed=failed, rollout_count=2)
+
+    async def respond(**kwargs: object) -> types.SimpleNamespace:
+        if create.await_count == 1:
+            await started.wait()
+            return types.SimpleNamespace(stop_reason="refusal")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+        return create.return_value
+
+    create.side_effect = respond
+    rows = [asyncio.create_task(teacher.generate_batch(request)) for row in range(2)]
+    batch = asyncio.create_task(gather_teacher_tasks(rows, failed))
+    try:
+        await asyncio.wait_for(cleaning.wait(), timeout=2)
+        await asyncio.wait_for(asyncio.wait([rows[1]]), timeout=2)
+        assert not batch.done()
+    finally:
+        release.set()
+    with pytest.raises(ValueError, match="stop reason.*refusal"):
+        await asyncio.wait_for(batch, timeout=2)
+    assert cleaned.is_set() and all(row.done() for row in rows)
     assert create.await_count == 2
 
 

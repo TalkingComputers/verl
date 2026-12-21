@@ -14,9 +14,9 @@
 
 import asyncio
 import threading
-from collections.abc import Coroutine, Mapping, MutableMapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import TypeVar, cast
 
 import numpy as np
 import torch
@@ -26,9 +26,13 @@ from tensordict.tensorclass import NonTensorData, NonTensorStack
 from transfer_queue import KVBatchMeta
 
 from verl.experimental.omniopd.rollout import OmniOPDRolloutBuilder
-from verl.experimental.omniopd.teacher_metrics import empty_teacher_metrics
+from verl.experimental.omniopd.teacher_metrics import (
+    OmniOPDTeacherMetrics,
+    empty_teacher_metrics,
+    merge_teacher_metrics,
+)
 from verl.experimental.omniopd.teacher_prefix import Message
-from verl.experimental.omniopd.verification import empty_verifier_metrics
+from verl.experimental.omniopd.verification import OmniOPDVerifierMetrics, empty_verifier_metrics
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 OMNIOPD_TENSOR_KEYS: tuple[str, str, str] = (
@@ -398,51 +402,18 @@ def add_omniopd_runtime_metrics(
     active_diagnostics = [diagnostic for diagnostic in diagnostics if not diagnostic.get("is_padding", False)]
     if not active_diagnostics:
         return
-    teacher_totals: MutableMapping[str, object] = {
-        "request_count": 0,
-        "retry_count": 0,
-        "timeout_count": 0,
-        "failure_count": 0,
-        "empty_continuation_count": 0,
-        "generated_token_count": 0,
-        "projected_generated_token_count": 0,
-        "generated_token_count_is_measured": True,
-        "max_tokens_enforced": True,
-        "latency_seconds": [],
-        "prefix_token_lengths": [],
-    }
-    verifier_totals: MutableMapping[str, object] = {
-        "request_count": 0,
-        "retry_count": 0,
-        "timeout_count": 0,
-        "failure_count": 0,
-        "latency_seconds": [],
-    }
+    teacher_totals = merge_teacher_metrics(
+        [cast(OmniOPDTeacherMetrics, row["omniopd_teacher_metrics"]) for row in active_diagnostics]
+    )
+    verifier_totals = empty_verifier_metrics()
     chunk_counts = []
     insufficient_count = 0
     for diagnostic in active_diagnostics:
-        teacher_metrics = diagnostic["omniopd_teacher_metrics"]
-        verifier_metrics = diagnostic["omniopd_verifier_metrics"]
-        for key in (
-            "request_count",
-            "retry_count",
-            "timeout_count",
-            "failure_count",
-            "empty_continuation_count",
-            "generated_token_count",
-            "projected_generated_token_count",
-        ):
-            teacher_totals[key] = int(teacher_totals[key]) + int(teacher_metrics[key])
-        teacher_totals["generated_token_count_is_measured"] = bool(
-            teacher_totals["generated_token_count_is_measured"]
-        ) and bool(teacher_metrics["generated_token_count_is_measured"])
-        teacher_totals["max_tokens_enforced"] = bool(teacher_totals["max_tokens_enforced"]) and bool(
-            teacher_metrics["max_tokens_enforced"]
-        )
-        teacher_totals["latency_seconds"].extend(teacher_metrics["latency_seconds"])
-        teacher_totals["prefix_token_lengths"].extend(teacher_metrics["prefix_token_lengths"])
-        for key in ("request_count", "retry_count", "timeout_count", "failure_count"):
-            verifier_totals[key] = int(verifier_totals[key]) + int(verifier_metrics[key])
+        verifier_metrics = cast(OmniOPDVerifierMetrics, diagnostic["omniopd_verifier_metrics"])
+        verifier_totals["request_count"] += verifier_metrics["request_count"]
+        verifier_totals["retry_count"] += verifier_metrics["retry_count"]
+        verifier_totals["timeout_count"] += verifier_metrics["timeout_count"]
+        verifier_totals["failure_count"] += verifier_metrics["failure_count"]
         verifier_totals["latency_seconds"].extend(verifier_metrics["latency_seconds"])
         chunk_counts.append(int(diagnostic.get("audited_chunk_count", len(diagnostic.get("omniopd_chunks", [])))))
         insufficient_count += int(bool(diagnostic.get("chunk_budget_insufficient", False)))
@@ -458,10 +429,11 @@ def add_omniopd_runtime_metrics(
     metrics["omniopd/teacher/max_tokens_enforced"] = teacher_totals["max_tokens_enforced"]
     add_sequence_metrics(metrics, "omniopd/teacher/latency_seconds", teacher_totals["latency_seconds"])
     add_sequence_metrics(metrics, "omniopd/teacher/prefix_tokens", teacher_totals["prefix_token_lengths"])
-    if teacher_totals["generated_token_count_is_measured"] and sum(teacher_totals["latency_seconds"]) > 0.0:
-        metrics["omniopd/teacher/tokens_per_second"] = teacher_totals["generated_token_count"] / sum(
-            teacher_totals["latency_seconds"]
-        )
+    window = teacher_totals.get("rollout_window")
+    elapsed = window[1] - window[0] if window is not None else sum(teacher_totals["latency_seconds"])
+    metrics.pop("omniopd/teacher/tokens_per_second", None)
+    if teacher_totals["generated_token_count_is_measured"] and elapsed > 0:
+        metrics["omniopd/teacher/tokens_per_second"] = teacher_totals["generated_token_count"] / elapsed
     metrics["omniopd/verifier/requests"] = verifier_totals["request_count"]
     metrics["omniopd/verifier/retries"] = verifier_totals["retry_count"]
     metrics["omniopd/verifier/timeouts"] = verifier_totals["timeout_count"]

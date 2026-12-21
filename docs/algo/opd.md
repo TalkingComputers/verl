@@ -900,6 +900,8 @@ where $\pi_{\mathrm{ref}}$ is the **frozen initial student checkpoint** and the 
 
 Use the synchronous v1 trainer with FSDP, unfused logits, `distillation_loss.use_policy_gradient=false` and `actor.loss_agg_mode=seq-mean-token-sum`. The colocated `ActorRolloutRefWorker` checks that the reference matches the initial actor using a parameter fingerprint and a forward KL probe. On resume, it checks the fingerprint against the saved metadata. The Megatron path is experimental and disabled by default.
 
+Each rollout batch must produce exactly one actor update. Set `actor_rollout_ref.actor.ppo_epochs=1`, `actor_rollout_ref.actor.ppo_mini_batch_size` equal to `data.train_batch_size`, and `trainer.v1.sampler.max_off_policy_threshold=1`. To reduce memory use, change the per-GPU microbatch size instead of splitting the optimizer update. A built-in teacher uses its resolved routing key (`default` for a single teacher), independent of its YAML entry name.
+
 ### Configuration
 
 All knobs live under `distillation.omniopd.*`; defaults are the paper defaults ($M{=}10$, $C{=}50$, $N{=}10$, $\alpha{=}1.0$) and $\beta$ is `distillation.distillation_loss.reference_kl_coef` (default `0.1`).
@@ -912,6 +914,10 @@ All knobs live under `distillation.omniopd.*`; defaults are the paper defaults (
 - `reference_kl.*` — `token_chunk_size` bounds full-vocab KL memory inside microbatches (default `2048`); `identity_probe_max_kl` / `identity_probe_max_logprob_diff` are the startup identity tolerances; `enable_megatron` opts into the vocab-parallel path.
 
 With the defaults, one student response can request 100 teacher continuations and up to 5,000 generated teacher tokens, excluding prompt tokens and retries. Set the chunk budget and concurrency to fit your teacher.
+
+An immediate natural stop counts as one empty continuation when both `ignore_eos` and `require_exact_length` are false. The built-in provider rejects aborted generations and zero-token responses without a natural stop reason. Exact-length requests still need the full token count.
+
+`omniopd/teacher/tokens_per_second` divides measured output tokens by elapsed time from the first teacher request to the last completion in the batch. Concurrent requests share that interval. Rows without teacher work do not affect measurement coverage. If any active provider cannot report token counts, the trainer omits throughput.
 
 ### Teacher providers
 

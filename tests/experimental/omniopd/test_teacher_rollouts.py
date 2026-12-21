@@ -837,6 +837,41 @@ def test_generate_one_rollout_does_not_hold_global_semaphore_while_waiting_for_r
     asyncio.run(run_test())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["stop", "completed", "aborted", "abort", "length", None])
+async def test_builtin_provider_distinguishes_immediate_eos_from_failed_generation(
+    monkeypatch: pytest.MonkeyPatch, reason: str | None
+) -> None:
+    from dataclasses import replace
+
+    client = TeacherClient([])
+    calls: list[str] = []
+
+    async def generate(request_id: str, **kwargs: object) -> TokenOutput:
+        calls.append(request_id)
+        return TokenOutput(token_ids=[], stop_reason=reason)
+
+    monkeypatch.setattr(client, "generate", generate)
+    route = TeacherClientRoute("default", make_model_config(), client)
+    provider = DefaultVerlTeacherContinuationProvider(1, {}, frozenset({"default"}), 4, {})
+    runtime = replace(make_runtime(), client=client)
+    monkeypatch.setattr(provider.runtime_cache, "get_runtime", lambda route: runtime)
+    request = replace(make_request(rollout_count=1), teacher_route=route)
+    if reason not in {"stop", "completed"}:
+        with pytest.raises(ValueError, match="did not complete|without a natural stop"):
+            await provider.generate_batch(request)
+        return
+    batch = await provider.generate_batch(request)
+    texts, metrics = validate_teacher_continuation_batch(request, batch)
+    assert texts == [[""]]
+    assert len(calls) == metrics["empty_continuation_count"] == 1
+    assert metrics["generated_token_count"] == 0
+    assert metrics["generated_token_count_is_measured"] is True
+    assert metrics["rollout_window"][0] <= metrics["rollout_window"][1]
+    with pytest.raises(ValueError, match="length must equal"):
+        await provider.generate_batch(replace(request, require_exact_length=True))
+
+
 def test_validate_teacher_continuation_batch_accepts_empty_text_under_natural_eos() -> None:
     request = make_request(prefix_context_count=1, rollout_count=2, max_tokens=3)
 

@@ -722,12 +722,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 )
                 loss_settings = distillation_config.distillation_loss.loss_settings
                 if loss_settings.teacher_signal == DistillationTeacherSignal.ROLLOUT_VERIFICATION:
+                    if self.ref is None:
+                        raise ValueError("omniopd_chunk requires ActorRolloutRefWorker with a colocated reference")
                     ensure_omniopd_reference_kl_strategy_supported(
                         actor_config.strategy,
                         allow_megatron=distillation_config.omniopd.reference_kl.enable_megatron,
+                        actor_pipeline_size=getattr(actor_config.engine, "pipeline_model_parallel_size", 1),
+                        reference_pipeline_size=getattr(self.ref.engine_config, "pipeline_model_parallel_size", 1),
                     )
-                    if self.ref is None:
-                        raise ValueError("omniopd_chunk requires ActorRolloutRefWorker with a colocated reference")
                     self.loss_fn = OmniOPDReferenceKLLoss(
                         actor_loss_fn=self.loss_fn,
                         reference_worker=self.ref,
@@ -837,9 +839,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def compute_omniopd_reference_identity_metrics(self, data: TensorDict) -> TensorDict | None:
         if self.ref is None:
             raise ValueError("omniopd reference identity probe requires ActorRolloutRefWorker")
-        actor_kl_data = data.clone(recurse=True)
-        actor_logprob_data = data.clone(recurse=True)
-        ref_data = data.clone(recurse=True)
+        actor_kl_data = data.copy()
+        actor_logprob_data = data.copy()
         tu.assign_non_tensor(
             actor_kl_data,
             calculate_entropy=False,
@@ -848,9 +849,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             use_fused_kernels=False,
         )
         tu.assign_non_tensor(
-            actor_logprob_data, calculate_entropy=False, compute_loss=False, distillation_logits_mode="none"
+            actor_logprob_data,
+            calculate_entropy=False,
+            compute_loss=False,
+            distillation_logits_mode="none",
+            distillation_only=False,
         )
-        tu.assign_non_tensor(ref_data, calculate_entropy=False, compute_loss=False, distillation_logits_mode="none")
+        ref_data = actor_logprob_data.copy()
         actor_loss_fn = self.actor.loss_fn
         actor_prepare_batch_fn = self.actor.prepare_batch_fn
         ref_loss_fn = self.ref.loss_fn
@@ -859,15 +864,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         def identity_loss(
             model_output: dict[str, torch.Tensor], data: TensorDict, dp_group: torch.distributed.ProcessGroup | None
         ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            reference_kl = no_padding_2_padding(model_output[OMNIOPD_REFERENCE_KL_KEY], data)
-            response_mask = data["response_mask"]
-            if response_mask.is_nested:
-                response_mask = response_mask.bool().to_padded_tensor(False)
-            else:
-                response_mask = response_mask.bool()
-            valid_kl = reference_kl[response_mask]
-            max_kl = valid_kl.max() if valid_kl.numel() else torch.zeros((), device=reference_kl.device)
-            return torch.zeros((), device=reference_kl.device), {"omniopd/reference_identity_max_kl": max_kl}
+            return torch.zeros((), device=model_output[OMNIOPD_REFERENCE_KL_KEY].device), {}
 
         try:
             if self.distillation_config is None:
@@ -886,32 +883,40 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.ref.set_loss_fn(ref_loss_fn, prepare_batch_fn=ref_prepare_batch_fn)
         actor_logprob_output = self.actor.infer_batch(actor_logprob_data)
         ref_output = self.ref.infer_batch(ref_data)
-        if actor_kl_output is None or actor_logprob_output is None or ref_output is None:
-            return None
-        reference_kl = actor_kl_output[OMNIOPD_REFERENCE_KL_KEY]
-        response_mask = data["response_mask"]
-        if response_mask.is_nested:
-            response_mask = response_mask.bool().to_padded_tensor(False)
-        else:
-            response_mask = response_mask.bool()
-        valid_reference_kl = no_padding_2_padding(reference_kl, data)[response_mask]
-        max_kl = valid_reference_kl.max() if valid_reference_kl.numel() else torch.tensor(0.0)
-        actor_log_probs = no_padding_2_padding(actor_logprob_output["log_probs"], data)
-        ref_log_probs = no_padding_2_padding(ref_output["log_probs"], data)
-        logprob_diff = (actor_log_probs - ref_log_probs).abs()[response_mask]
-        max_logprob_diff = logprob_diff.max() if logprob_diff.numel() else torch.tensor(0.0)
+        output_rank = self.actor.engine.is_mp_src_rank_with_outputs()
+        maxima = torch.full((2,), -torch.inf, dtype=torch.float32)
+        if output_rank:
+            reference_kl = actor_kl_output.get(OMNIOPD_REFERENCE_KL_KEY, None) if actor_kl_output is not None else None
+            actor_log_probs = actor_logprob_output.get("log_probs", None) if actor_logprob_output is not None else None
+            ref_log_probs = ref_output.get("log_probs", None) if ref_output is not None else None
+            if reference_kl is None or actor_log_probs is None or ref_log_probs is None:
+                maxima.fill_(torch.inf)
+            else:
+                response_mask = data["response_mask"].bool()
+                if response_mask.is_nested:
+                    response_mask = response_mask.to_padded_tensor(False)
+                if response_mask.any():
+                    valid_kl = no_padding_2_padding(reference_kl, data)[response_mask]
+                    actor_tokens = no_padding_2_padding(actor_log_probs, data)[response_mask]
+                    ref_tokens = no_padding_2_padding(ref_log_probs, data)[response_mask]
+                    for index, values in enumerate((valid_kl, (actor_tokens - ref_tokens).abs())):
+                        maxima[index] = values.masked_fill(~values.isfinite(), torch.inf).max()
+                else:
+                    maxima.fill_(torch.inf)
         if torch.distributed.is_available() and torch.distributed.is_initialized():
-            max_kl = max_kl.to(get_device_name())
-            max_logprob_diff = max_logprob_diff.to(get_device_name())
-            torch.distributed.all_reduce(max_kl, op=torch.distributed.ReduceOp.MAX)
-            torch.distributed.all_reduce(max_logprob_diff, op=torch.distributed.ReduceOp.MAX)
+            maxima = maxima.to(get_device_name())
+            torch.distributed.all_reduce(maxima, op=torch.distributed.ReduceOp.MAX)
+        if not output_rank:
+            return None
+        maxima = maxima.cpu()
+        maxima.masked_fill_(maxima == -torch.inf, torch.inf)
         return TensorDict(
             {
-                "omniopd_reference_identity_max_kl": max_kl.cpu(),
-                "omniopd_reference_identity_max_logprob_diff": max_logprob_diff.cpu(),
+                "omniopd_reference_identity_max_kl": maxima[0],
+                "omniopd_reference_identity_max_logprob_diff": maxima[1],
             },
             batch_size=[],
-        ).cpu()
+        )
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     # scheduled=True: this stage iterates over update mini-batches, so in discrete mode its trace
@@ -933,15 +938,27 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if worker is None:
             raise ValueError("omniopd reference identity probe requires ActorRolloutRefWorker")
         module = getattr(worker.engine, "module", None)
-        if module is None:
+        chunked = isinstance(module, list | tuple)
+        chunks = module if chunked else (module,)
+        if not chunks or any(not isinstance(chunk, torch.nn.Module) for chunk in chunks):
             raise ValueError("omniopd fingerprint requires a loaded policy module")
+        megatron = chunked or getattr(getattr(worker, "engine_config", None), "strategy", None) == "megatron"
         local_hasher = hashlib.sha256()
-        for name, parameter in sorted(module.named_parameters(), key=lambda item: item[0]):
-            tensor = parameter.detach().cpu().contiguous()
-            local_hasher.update(name.encode("utf-8"))
-            local_hasher.update(str(tensor.dtype).encode("utf-8"))
-            local_hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
-            local_hasher.update(tensor.view(-1).view(torch.uint8).numpy().tobytes())
+        reload_parameters = megatron and worker.engine.is_param_offload_enabled
+        with worker.engine.eval_mode() if reload_parameters else nullcontext():
+            for index, chunk in enumerate(chunks):
+                if len(chunks) > 1:
+                    local_hasher.update(f"chunk:{index}\0".encode())
+                for name, parameter in sorted(chunk.named_parameters(), key=lambda item: item[0]):
+                    if megatron:
+                        while name.startswith("module."):
+                            name = name.removeprefix("module.")
+                    tensor = parameter.detach().cpu().contiguous()
+                    local_hasher.update(name.encode("utf-8"))
+                    local_hasher.update(str(tensor.dtype).encode("utf-8"))
+                    local_hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
+                    local_hasher.update(memoryview(tensor.view(-1).view(torch.uint8).numpy()))
+                    del tensor
         local_digest = local_hasher.hexdigest()
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             gathered_digests = [None for _ in range(torch.distributed.get_world_size())]

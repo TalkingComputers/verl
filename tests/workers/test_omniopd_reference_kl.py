@@ -224,12 +224,14 @@ def test_omniopd_reference_kl_wrapper_runs_nested_reference_without_logit_payloa
 
     data = TensorDict({"input_ids": torch.ones(1, 4, dtype=torch.long)}, batch_size=[1])
     data["max_token_len_per_gpu"] = NonTensorData(999)
-    tu.assign_non_tensor(data, compute_loss=False)
+    tu.assign_non_tensor(data, compute_loss=False, disable_auto_offload=True)
     output = wrapper(student_logits=actor_logits, data=data)
     assert set(output) == {OMNIOPD_REFERENCE_KL_KEY}
     assert output[OMNIOPD_REFERENCE_KL_KEY].shape == actor_logits.shape[:2]
     assert reference_worker.seen_data is not None
     assert reference_worker.seen_data["compute_loss"] is True
+    assert reference_worker.seen_data["disable_auto_offload"] is False
+    assert data["disable_auto_offload"] is True
     assert reference_worker.seen_data["distillation_logits_mode"] == "reference_kl"
     assert reference_worker.seen_data["max_token_len_per_gpu"] == 123
     assert reference_worker.seen_data["use_dynamic_bsz"] is False

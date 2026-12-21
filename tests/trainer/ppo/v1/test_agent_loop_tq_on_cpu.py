@@ -166,7 +166,8 @@ class _DummyWorker:
     _compute_position_ids = AgentLoopWorker._compute_position_ids
     _compute_score = AgentLoopWorker._compute_score
     _compute_teacher_logprobs = AgentLoopWorker._compute_teacher_logprobs
-    distillation_enabled = False
+    use_agent_loop_teacher_logprobs = False
+    need_streaming_reward_score = True
 
     def __init__(self, topk_log_probs: int):
         self.rollout_config = OmegaConf.create({"topk_log_probs": topk_log_probs})

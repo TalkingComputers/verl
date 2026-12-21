@@ -900,6 +900,8 @@ where $\pi_{\mathrm{ref}}$ is the **frozen initial student checkpoint** and the 
 
 Use the synchronous v1 trainer with FSDP, unfused logits, `distillation_loss.use_policy_gradient=false` and `actor.loss_agg_mode=seq-mean-token-sum`. The colocated `ActorRolloutRefWorker` checks that the reference matches the initial actor using a parameter fingerprint and a forward KL probe. On resume, it checks the fingerprint against the saved metadata. The Megatron path is experimental and disabled by default.
 
+Each rollout batch must produce exactly one actor update. Set `actor_rollout_ref.actor.ppo_epochs=1`, `actor_rollout_ref.actor.ppo_mini_batch_size` equal to `data.train_batch_size`, and `trainer.v1.sampler.max_off_policy_threshold=1`. To reduce memory use, change the per-GPU microbatch size instead of splitting the optimizer update. A built-in teacher uses its resolved routing key (`default` for a single teacher), independent of its YAML entry name.
+
 ### Configuration
 
 All knobs live under `distillation.omniopd.*`; defaults are the paper defaults ($M{=}10$, $C{=}50$, $N{=}10$, $\alpha{=}1.0$) and $\beta$ is `distillation.distillation_loss.reference_kl_coef` (default `0.1`).

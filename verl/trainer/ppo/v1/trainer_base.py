@@ -403,6 +403,7 @@ class PPOTrainer(ABC):
                 loss_settings=loss_settings,
                 has_colocated_reference_policy=has_colocated_reference_policy,
                 has_initial_actor_reference_policy=has_initial_actor_reference_policy,
+                resolved_config=self.distillation_config,
             )
             self.omniopd_async_runner = OmniOPDAsyncRunner()
 

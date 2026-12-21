@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import math
 import os
 from collections.abc import Mapping
 from typing import Any
@@ -56,7 +57,14 @@ def validate_omniopd_trainer_config(
     threshold = config.trainer.v1.sampler.max_off_policy_threshold
     if type(threshold) is not int or threshold != 1:
         raise ValueError("omniopd_chunk requires trainer.v1.sampler.max_off_policy_threshold=1")
-    if config.actor_rollout_ref.actor.loss_agg_mode != loss_settings.required_loss_agg_mode:
+    actor = config.actor_rollout_ref.actor
+    if actor.ppo_epochs != 1:
+        raise ValueError("omniopd_chunk requires actor_rollout_ref.actor.ppo_epochs=1")
+    if config.trainer.v1.get("sync", {}).get("parameter_sync_step", 1) != 1:
+        raise ValueError("omniopd_chunk requires trainer.v1.sync.parameter_sync_step=1")
+    if actor.ppo_mini_batch_size != config.data.train_batch_size:
+        raise ValueError("omniopd_chunk requires actor.ppo_mini_batch_size equal to data.train_batch_size")
+    if actor.loss_agg_mode != loss_settings.required_loss_agg_mode:
         raise ValueError("omniopd_chunk requires actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-sum")
     if config.trainer.get("rollout_data_dir", None):
         raise ValueError("omniopd_chunk does not support trainer.rollout_data_dir")
@@ -72,6 +80,9 @@ def validate_omniopd_trainer_config(
         raise ValueError("omniopd_chunk reference KL requires actor_rollout_ref.model.use_fused_kernels=False")
     if actor_dp_size <= 0 or required_batch_multiple <= 0:
         raise ValueError("omniopd trainer batch invariants must be positive")
+    batch_size = actor.ppo_mini_batch_size * config.actor_rollout_ref.rollout.n
+    if batch_size % actor_dp_size or batch_size % required_batch_multiple:
+        raise ValueError("omniopd_chunk requires one global actor minibatch divisible by the trainer batch multiple")
 
 
 def has_initial_actor_reference_policy_config(config: DictConfig) -> bool:
@@ -118,26 +129,27 @@ def get_worker_reference_identity_metrics(
     if not callable(identity_call):
         raise ValueError("omniopd reference identity probe requires ActorRolloutRefWorker")
     metrics = materialize_remote_value(identity_call(probe_batch))
-    if isinstance(metrics, list | tuple):
-        metrics_items = [item for item in metrics if item is not None]
-        if not metrics_items:
-            raise ValueError("omniopd reference policy probe exceeded tolerance")
-        max_kl = max(float(item["omniopd_reference_identity_max_kl"]) for item in metrics_items)
-        max_logprob_diff = max(float(item["omniopd_reference_identity_max_logprob_diff"]) for item in metrics_items)
-    else:
-        max_kl = float(metrics["omniopd_reference_identity_max_kl"])
-        max_logprob_diff = float(metrics["omniopd_reference_identity_max_logprob_diff"])
+    items = metrics if isinstance(metrics, list | tuple) else [metrics]
+    pairs = [
+        (float(item["omniopd_reference_identity_max_kl"]), float(item["omniopd_reference_identity_max_logprob_diff"]))
+        for item in items
+        if item is not None
+    ]
+    if not pairs or not all(math.isfinite(value) for pair in pairs for value in pair):
+        raise ValueError("omniopd reference policy probe requires finite metrics from output ranks")
     return {
-        "omniopd/reference_identity_max_kl": max_kl,
-        "omniopd/reference_identity_max_logprob_diff": max_logprob_diff,
+        "omniopd/reference_identity_max_kl": max(pair[0] for pair in pairs),
+        "omniopd/reference_identity_max_logprob_diff": max(pair[1] for pair in pairs),
     }
 
 
 def validate_reference_identity_metrics(metrics: dict[str, float], max_kl: float, max_logprob_diff: float) -> None:
-    if metrics["omniopd/reference_identity_max_kl"] > max_kl:
-        raise ValueError("omniopd reference policy probe exceeded tolerance")
-    if metrics["omniopd/reference_identity_max_logprob_diff"] > max_logprob_diff:
-        raise ValueError("omniopd reference policy probe exceeded tolerance")
+    for key, limit in (
+        ("omniopd/reference_identity_max_kl", max_kl),
+        ("omniopd/reference_identity_max_logprob_diff", max_logprob_diff),
+    ):
+        if not math.isfinite(metrics[key]) or not math.isfinite(limit) or limit < 0 or metrics[key] > limit:
+            raise ValueError(f"omniopd reference policy probe exceeded tolerance or returned a nonfinite value: {key}")
 
 
 def prove_omniopd_initial_reference_policy(
@@ -149,8 +161,8 @@ def prove_omniopd_initial_reference_policy(
     max_kl: float,
     max_logprob_diff: float,
 ) -> dict[str, float]:
-    if max_kl < 0.0 or max_logprob_diff < 0.0:
-        raise ValueError("omniopd reference identity probe thresholds must be non-negative")
+    if not all(math.isfinite(limit) and limit >= 0 for limit in (max_kl, max_logprob_diff)):
+        raise ValueError("omniopd reference identity probe thresholds must be non-negative and finite")
     if len(probe_batch) <= 0:
         raise ValueError("omniopd reference identity probe requires non-empty batch")
     if is_resume:

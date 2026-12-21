@@ -33,7 +33,9 @@ from verl.trainer.distillation import (
     need_distillation_teacher_pool,
     need_sampled_reference_logprobs,
 )
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import marked_timer
+from verl.workers.config import DistillationConfig
 from verl.workers.rollout.llm_server import LLMServerClient
 
 if TYPE_CHECKING:
@@ -47,6 +49,7 @@ def create_omniopd_rollout_builder(
     loss_settings: DistillationLossSettings,
     has_colocated_reference_policy: bool,
     has_initial_actor_reference_policy: bool,
+    resolved_config: DistillationConfig | None = None,
 ) -> OmniOPDRolloutBuilder | None:
     if loss_settings.teacher_signal != DistillationTeacherSignal.ROLLOUT_VERIFICATION:
         return None
@@ -57,16 +60,14 @@ def create_omniopd_rollout_builder(
         raise ValueError("omniopd_chunk requires colocated reference policy for exact reference-policy forward KL")
     if not has_initial_actor_reference_policy:
         raise ValueError("omniopd_chunk requires the reference policy to be the frozen initial actor checkpoint")
-    uses_teacher_pool = need_distillation_teacher_pool(config)
-    if uses_teacher_pool and teacher_client is None:
-        raise ValueError("default OmniOPD teacher provider requires teacher_client")
-    distillation_config = config.distillation
-    router = (
-        TeacherClientRouter(distillation_config.teacher_models, teacher_client, distillation_config.teacher_key)
-        if uses_teacher_pool
-        else None
-    )
-    teacher_rollout_config = distillation_config.omniopd.teacher_rollout
+    router = None
+    if need_distillation_teacher_pool(config):
+        if teacher_client is None:
+            raise ValueError("default OmniOPD teacher provider requires teacher_client")
+        if resolved_config is None:
+            resolved_config = omega_conf_to_dataclass(config.distillation)
+        router = TeacherClientRouter(resolved_config.teacher_models, teacher_client, resolved_config.teacher_key)
+    teacher_rollout_config = config.distillation.omniopd.teacher_rollout
     continuation_provider = load_teacher_continuation_provider(
         provider_path=teacher_rollout_config.continuation_provider_path,
         provider_name=teacher_rollout_config.continuation_provider_name,
@@ -142,6 +143,10 @@ def run_omniopd_after_sample(
         with marked_timer("reward", timing_raw, color="yellow"):
             batch = trainer._compute_reward_colocate(batch, metrics=metrics)
     batch = trainer._balance_batch(batch, metrics=metrics)
+    actor_config = trainer.config.actor_rollout_ref
+    update_size = actor_config.actor.ppo_mini_batch_size * actor_config.rollout.n
+    if trainer.config.trainer.critic_warmup <= trainer.global_steps and len(batch.tags) != update_size:
+        raise ValueError("omniopd_chunk requires exactly one actor update per balanced rollout batch")
     prove_omniopd_reference_identity(trainer, batch, metrics)
     with marked_timer("old_log_prob", timing_raw, color="blue"):
         batch = trainer._compute_old_log_prob(batch, metrics=metrics)
